@@ -1,0 +1,453 @@
+"""Stage barriers, hard gates, and targeted regeneration."""
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import random
+import time
+
+from .model import Model, Rejected, VISION_STAGES
+from .prompts import ADVICE
+from .schema import (Invalid, MEDIA, STAGES, keys, require, rows, sample_id,
+                     string, validate_links, validate_row)
+
+
+def discover(directory: Path):
+    """Never recurse; nested data should not be silently excluded."""
+    images = []
+    for path in sorted(directory.iterdir()):
+        if path.is_symlink() or path.is_dir():
+            raise Invalid("image", "the image directory must be flat and free of symlinks")
+        if path.is_file() and path.suffix.lower() in MEDIA:
+            sample_id(path.name)
+            images.append(path)
+    require(bool(images), "image", "no supported images found")
+    return images
+
+
+def seed_sample(images, count, rng_seed):
+    ordered_images = sorted(images)
+    return random.Random(rng_seed).sample(ordered_images, min(count, len(ordered_images)))
+
+
+def no_sample_id(row):
+    return {k: v for k, v in row.items() if k != "sample_id"}
+
+
+@dataclass
+class Sample:
+    image: Path
+    records: dict = field(default_factory=dict)
+    events: list = field(default_factory=list)
+    macro_diagnostics: list = field(default_factory=list)
+
+    @property
+    def sid(self):
+        return self.image.name
+
+    def data(self, stage):
+        return [no_sample_id(row) for row in self.records[stage]]
+
+    def note(self, stage, status, code, **context):
+        self.events.append({"sample_id": self.sid, "stage": stage, "status": status,
+                            "code": code, **context})
+
+
+def macro_issue(issue, block):
+    severity = issue["severity"]
+    require(severity in ("error", "hint", "uncertain"), "fields", "invalid macro issue severity")
+    evidence = issue["evidence"]
+    if evidence is not None:
+        keys(evidence, {"field", "quote", "observed"})
+        require(evidence["field"] in ("src", "tgt", "ps"), "fields", "macro evidence must identify a text field")
+        for key in ("quote", "observed"):
+            string(evidence[key], key, empty=True)
+    downgrade = None
+    if severity == "error":
+        if evidence is None or not evidence["observed"]:
+            downgrade = "missing_evidence"
+        else:
+            text, quote = block[evidence["field"]], evidence["quote"]
+            if (quote and quote not in text) or (not quote and text):
+                downgrade = "quote_mismatch"
+    return {**issue, "reported_severity": severity,
+            "severity": "uncertain" if downgrade else severity, "downgrade": downgrade}
+
+
+def parse_review(value, blocks, *, kinds=(), macro=False):
+    keys(value, {"reviewed_macro_ids", "issues"})
+    reviewed, issues = value["reviewed_macro_ids"], value["issues"]
+    require(isinstance(reviewed, list) and all(isinstance(mid, str) for mid in reviewed)
+            and len(reviewed) == len(blocks) and set(reviewed) == set(blocks),
+            "references", "judge must review every macro ID exactly once")
+    require(isinstance(issues, list), "fields", "issues must be an array")
+    seen, parsed = set(), []
+    fields = {"macro_id", "reason"}
+    if macro:
+        fields |= {"severity", "evidence"}
+    elif kinds:
+        fields |= {"related_macro_ids", "kind"}
+    for issue in issues:
+        keys(issue, fields)
+        mid = issue["macro_id"]
+        require(isinstance(mid, str) and mid in blocks and mid not in seen,
+                "references", "judge issue must uniquely reference a known macro")
+        if kinds:
+            require(issue["kind"] in kinds, "fields", "issue kind must be coverage or unsupported")
+            related = issue["related_macro_ids"]
+            require(isinstance(related, list)
+                    and all(isinstance(r, str) and r in blocks and r != mid for r in related)
+                    and len(set(related)) == len(related), "references",
+                    "judge related_macro_ids must reference other distinct known macros")
+        seen.add(mid)
+        string(issue["reason"], "reason")
+        parsed.append(macro_issue(issue, blocks[mid]) if macro else issue)
+    return parsed
+
+
+def parse_macro_review(value, blocks):
+    keys(value, {"reviewed_macro_ids", "issues", "transcription_checks"})
+    issues = parse_review({k: value[k] for k in ("reviewed_macro_ids", "issues")}, blocks, macro=True)
+    targets = {}
+    for item in rows({"transcription_checks": value["transcription_checks"]}, "transcription_checks"):
+        keys(item, {"macro_id", "region"})
+        mid = item["macro_id"]
+        require(isinstance(mid, str) and mid in blocks and mid not in targets,
+                "references", "transcription check must uniquely reference a known macro")
+        string(item["region"], "region")
+        targets[mid] = item["region"]
+    return issues, targets
+
+
+def parse_transcription_review(value, targets, blocks):
+    result = {}
+    for item in rows(value, "readings", nonempty=True):
+        keys(item, {"macro_id", "quote", "reading", "reason"})
+        mid = item["macro_id"]
+        require(isinstance(mid, str) and mid in targets and mid not in result,
+                "references", "reading must uniquely reference a requested macro")
+        quote, reading = item["quote"], item["reading"]
+        string(quote, "quote", empty=True)
+        string(reading, "reading", empty=True)
+        string(item["reason"], "reason")
+        src = blocks[mid]["src"]
+        valid_quote = quote in src if quote else not reading or not src
+        require(valid_quote, "references", "transcription quote does not match the current source")
+        if not reading:
+            status = "unclear"
+        elif reading.split() == quote.split():
+            status = "match"
+        else:
+            status = "different"
+        result[mid] = {**item, "status": status}
+    require(result.keys() == targets.keys(), "references", "transcription reviewer must return every requested macro")
+    return result
+
+
+class Pipeline:
+    def __init__(self, model: Model, prompts, examples, *, retries):
+        self.model = model
+        self.prompts = prompts
+        self.examples = examples
+        self.retries = retries
+
+    def ask(self, s, stage, data, parse, *, repair=None):
+        payload = {"input": data}
+        examples = [no_sample_id(e) for e in self.examples.get(stage, ()) if e["sample_id"] != s.sid]
+        if examples:
+            payload["few_shot"] = examples
+        if repair is not None:
+            payload["coverage_feedback"] = repair
+        for attempt in range(1, self.retries + 2):
+            try:
+                response = self.model.complete(stage, self.prompts[stage], payload.copy(),
+                                               s.image if stage in VISION_STAGES else None)
+                return parse(response)
+            except Rejected:
+                raise
+            except Invalid as exc:
+                s.note(stage, "attempt_failed", exc.code, attempt=attempt,
+                       **({"macro_id": data["macro_block"]["macro_id"]} if stage == "propositions" else {}))
+                if attempt > self.retries:
+                    raise
+                payload["previous_error"] = {"code": exc.code, "detail": str(exc),
+                                             "rule": ADVICE.get(exc.code, "")}
+                if exc.code in {"connection", "transient_api"}:
+                    time.sleep(min(30, 2 ** min(attempt, 5)) + random.random())
+
+    def metadata(self, s):
+        def parse(value):
+            keys(value, {"lang", "domain"})
+            row = {"sample_id": s.sid, **value}
+            validate_row("metadata", row)
+            return [row]
+        return self.ask(s, "metadata", {}, parse)
+
+    def macro_blocks(self, s):
+        def parse(value):
+            result = []
+            for i, item in enumerate(rows(value, "macro_blocks", nonempty=True), 1):
+                keys(item, {"src", "tgt", "ps"})
+                row = {"sample_id": s.sid, "macro_id": f"M{i}", **item}
+                validate_row("macro_blocks", row)
+                result.append(row)
+            return result
+        metadata = s.data("metadata")[0]
+        blocks = {row["macro_id"]: row for row in self.ask(s, "macro_blocks", {"metadata": metadata}, parse)}
+        pending, confirm = [], {}
+        for review in range(1, self.retries + 2):
+            data = {"metadata": metadata, "macro_blocks": [no_sample_id(row) for row in blocks.values()]}
+            try:
+                issues, targets = self.ask(s, "macro_review", data, lambda value: parse_macro_review(value, blocks))
+                targets.update(confirm)
+                differences, unresolved = self.review_transcriptions(s, blocks, targets, review)
+            except Invalid as exc:
+                for entry in pending:
+                    entry.update(recheck="unavailable", recheck_error=exc.code)
+                raise
+            issues = [issue for issue in issues if issue["macro_id"] not in differences] + list(differences.values())
+            blocking = [issue for issue in issues if issue["severity"] == "error"]
+            affected = [issue["macro_id"] for issue in blocking]
+            for entry in pending:
+                mid = entry["macro_id"]
+                entry["recheck"] = "unavailable" if mid in unresolved else (
+                    "flagged" if mid in affected else "not_flagged")
+            pending = []
+            for issue in issues:
+                is_error = issue["severity"] == "error"
+                entry = {**issue, "sample_id": s.sid, "review": review,
+                         "before": self.macro_text(blocks[issue["macro_id"]]), "after": None,
+                         "repair": "not_attempted" if is_error else "not_applicable", "recheck": None}
+                s.macro_diagnostics.append(entry)
+                if is_error:
+                    pending.append(entry)
+            if differences:
+                s.note("macro_blocks", "coverage_failed", "transcription_grounding", review=review,
+                       macro_ids=list(differences))
+            other_errors = [mid for mid in affected if mid not in differences]
+            if other_errors:
+                s.note("macro_blocks", "coverage_failed", "macro_grounding", review=review, macro_ids=other_errors)
+            if unresolved:
+                for entry in pending:
+                    entry.update(repair="not_attempted", repair_error="transcription_unresolved")
+                raise Invalid("transcription_unresolved", f"could not verify critical source text in {', '.join(unresolved)}")
+            if not blocking:
+                return list(blocks.values())
+            if review > self.retries:
+                for entry in pending:
+                    entry["repair"] = "retry_exhausted"
+                raise Invalid("macro_grounding", f"unresolved macro issues in {', '.join(affected)}")
+            try:
+                repaired = self.repair_macros(s, metadata, blocks, blocking)
+            except Invalid as exc:
+                for entry in pending:
+                    entry.update(repair="failed", repair_error=exc.code)
+                raise
+            for entry in pending:
+                entry.update(after=self.macro_text(repaired[entry["macro_id"]]), repair="generated")
+            blocks.update(repaired)
+            confirm = {mid: targets[mid] for mid in affected if mid in targets}
+
+    def review_transcriptions(self, s, blocks, targets, review):
+        if not targets:
+            return {}, []
+        data = {"targets": [{"macro_id": mid, "region": region, "src": blocks[mid]["src"]}
+                            for mid, region in targets.items()]}
+        reads = self.ask(s, "transcription_review", data,
+                         lambda value: parse_transcription_review(value, targets, blocks))
+        differences, unresolved = {}, []
+        for mid, reading in reads.items():
+            status = reading["status"]
+            severity = {"match": "hint", "different": "error", "unclear": "uncertain"}[status]
+            evidence = {"field": "src", "quote": reading["quote"], "observed": reading["reading"]}
+            record = {"macro_id": mid, "severity": severity, "reported_severity": severity,
+                      "downgrade": None, "source": "transcription_review", "transcription_status": status,
+                      "region": targets[mid], "reason": reading["reason"], "evidence": evidence}
+            if status == "different":
+                differences[mid] = record
+            else:
+                s.macro_diagnostics.append({**record, "sample_id": s.sid, "review": review,
+                                            "before": self.macro_text(blocks[mid]), "after": None,
+                                            "repair": "not_applicable", "recheck": None})
+                if status == "unclear":
+                    unresolved.append(mid)
+        return differences, unresolved
+
+    @staticmethod
+    def macro_text(row):
+        return {key: row[key] for key in ("src", "tgt", "ps")}
+
+    def repair_macros(self, s, metadata, blocks, issues):
+        affected = {issue["macro_id"] for issue in issues}
+
+        def parse(value):
+            repaired = {}
+            for item in rows(value, "macro_blocks", nonempty=True):
+                keys(item, {"macro_id", "src", "tgt", "ps"})
+                mid = item["macro_id"]
+                require(isinstance(mid, str) and mid in affected and mid not in repaired,
+                        "references", "repair must not add, duplicate or change macro IDs")
+                row = {"sample_id": s.sid, **item}
+                validate_row("macro_blocks", row)
+                repaired[mid] = row
+            require(repaired.keys() == affected, "references", "repair must return every flagged macro ID")
+            return repaired
+
+        data = {"metadata": metadata, "macro_blocks": [no_sample_id(row) for mid, row in blocks.items()
+                                                      if mid in affected], "issues": issues}
+        return self.ask(s, "macro_repair", data, parse)
+
+    def block_propositions(self, s, block, related=(), repair=None):
+        mid = block["macro_id"]
+
+        def parse(value):
+            result = rows(value, "propositions", nonempty=True)
+            for i, item in enumerate(result, 1):
+                keys(item, {"src", "tgt", "tags"})
+                validate_row("propositions", {"sample_id": s.sid, "macro_id": mid,
+                                               "pros_id": f"P{i}", **item})
+            return result
+
+        data = {"metadata": s.data("metadata")[0], "macro_block": block,
+                "related_blocks": list(related)}
+        return self.ask(s, "propositions", data, parse, repair=repair)
+
+    def propositions(self, s):
+        blocks = {b["macro_id"]: b for b in s.data("macro_blocks")}
+        candidates = {mid: self.block_propositions(s, block) for mid, block in blocks.items()}
+
+        for review in range(1, self.retries + 2):
+            raw = [{"macro_id": mid, **prop} for mid, props in candidates.items() for prop in props]
+            result = [{"sample_id": s.sid, "pros_id": f"P{i}", **prop}
+                      for i, prop in enumerate(raw, 1)]
+            data = {"macro_blocks": list(blocks.values()),
+                    "propositions": [no_sample_id(row) for row in result]}
+            issues = self.ask(s, "coverage", data,
+                              lambda value: parse_review(value, blocks, kinds=("coverage", "unsupported")))
+            if not issues:
+                return result
+            issues_by_kind = {}
+            for issue in issues:
+                issues_by_kind.setdefault(issue["kind"], []).append(issue["macro_id"])
+            for kind, affected in issues_by_kind.items():
+                s.note("propositions", "coverage_failed", kind, review=review, macro_ids=affected)
+            if review > self.retries:
+                code = "unsupported" if "unsupported" in issues_by_kind else "coverage"
+                affected = ", ".join(issue["macro_id"] for issue in issues)
+                raise Invalid(code, f"unresolved proposition review issues in {affected}")
+            for issue in issues:
+                mid = issue["macro_id"]
+                related = [blocks[r] for r in issue["related_macro_ids"]]
+                candidates[mid] = self.block_propositions(s, blocks[mid], related,
+                                                         repair=issue["reason"])
+
+    def additional_info(self, s):
+        parents = {stage: s.records[stage] for stage in STAGES[:-1]}
+
+        def parse(value):
+            result = []
+            for i, item in enumerate(rows(value, "additional_info"), 1):
+                keys(item, {"macro_id", "pros_id", "output"})
+                if item["pros_id"] == "":
+                    item = {**item, "pros_id": None}
+                result.append({"sample_id": s.sid, "add_id": f"A{i}", **item})
+            validate_links({**parents, "additional_info": result})
+            return result
+
+        data = {stage: s.data(stage) for stage in STAGES[:-1]}
+        data["metadata"] = data["metadata"][0]
+        return self.ask(s, "additional_info", data, parse)
+
+    def apply(self, stage, s):
+        previous = STAGES[STAGES.index(stage) - 1]
+        if stage != STAGES[0] and previous not in s.records:
+            s.note(stage, "blocked", "upstream", blocked_by=previous)
+        else:
+            try:
+                s.records[stage] = getattr(self, stage)(s)
+            except Invalid as exc:
+                s.note(stage, "failed", exc.code, detail=str(exc))
+        return s
+
+
+def write_jsonl(path, records):
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        for row in records:
+            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def write_json(path, value):
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+
+
+def ordered(pool, function, items, limit):
+    """Submit a bounded window, but publish in input order."""
+    pending = deque()
+    try:
+        for item in items:
+            if len(pending) == limit:
+                yield pending.popleft().result()
+            pending.append(pool.submit(function, item))
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def run(images, output, pipeline, workers, *, config, progress=print, reuse=None):
+    """Publish each stage after completion, optionally seeding it with accepted same-version rows."""
+    reuse = {} if reuse is None else reuse
+    samples = []
+    for path in images:
+        if path.name in reuse:
+            previous = reuse[path.name]
+            require(previous.image == path and set(previous.records) == set(STAGES),
+                    "reuse", "reused rows must be a complete sample from the same image")
+            samples.append(Sample(path, records=previous.records.copy()))
+        else:
+            samples.append(Sample(path))
+    require(reuse.keys() <= {s.sid for s in samples}, "reuse", "reused sample is not in this run")
+    output.mkdir(mode=0o750)
+    write_json(output / "manifest.json", {"config": config, "sample_ids": [s.sid for s in samples]})
+    counts = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool, (output / "events.jsonl").open(
+        "x", encoding="utf-8", newline="\n",
+    ) as events, open(
+        output / "macro_diagnostics.jsonl", "x", encoding="utf-8", newline=chr(10),
+        opener=lambda path, flags: os.open(path, flags, 0o600),
+    ) as diagnostics:
+        for stage in STAGES:
+            progress(f"{stage}: starting ({len(samples)} selected samples)")
+            stage_events = []
+
+            def apply(s):
+                n = len(s.events)
+                return (s if s.sid in reuse else pipeline.apply(stage, s)), n
+
+            for s, start in ordered(pool, apply, samples, 2 * workers):
+                for event in s.events[start:]:
+                    events.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    stage_events.append(event)
+                if s.macro_diagnostics:
+                    for entry in s.macro_diagnostics:
+                        diagnostics.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + chr(10))
+                    diagnostics.flush()
+                    s.macro_diagnostics.clear()
+            events.flush()
+            write_jsonl(output / f"{stage}.jsonl", (row for s in samples for row in s.records.get(stage, ())))
+            stats = Counter(e["status"] for e in stage_events)
+            counts[stage] = {"accepted": sum(stage in s.records for s in samples),
+                             "failed": stats["failed"], "blocked": stats["blocked"]}
+            progress(f"{stage}: {counts[stage]}")
+    tables = {stage: [row for s in samples for row in s.records.get(stage, ())] for stage in STAGES}
+    validate_links(tables)
+    write_jsonl(output / "failures.jsonl", (e for s in samples for e in s.events
+                                             if e["status"] in {"failed", "blocked"}))
+    write_json(output / "summary.json", {"selected": len(samples), "stages": counts,
+                                         "completed": counts[STAGES[-1]]["accepted"]})
+    return samples

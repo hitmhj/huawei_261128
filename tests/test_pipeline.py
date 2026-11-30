@@ -1,0 +1,490 @@
+import json
+from collections import Counter
+from pathlib import Path
+import tempfile
+import unittest
+
+from huawei_annotator.__main__ import validate_output
+from huawei_annotator.bundle import apply_lessons, collect_lessons, freeze, load_bundle, load_lessons
+from huawei_annotator.model import Rejected
+from huawei_annotator.pipeline import Pipeline, Sample, discover, parse_review, parse_transcription_review, run, seed_sample, write_json
+from huawei_annotator.prompts import PROMPTS
+from huawei_annotator.schema import Invalid, STAGES
+
+META = {"lang": {"src": ["en", "ja"], "tgt": "zh"}, "domain": "Scene/Sign_Notice"}
+BLOCKS = {"macro_blocks": [{"src": "Open at 9.", "tgt": "9 点开放。", "ps": ""},
+                           {"src": "Except Sunday.", "tgt": "星期日除外。", "ps": ""}]}
+
+
+def macro_error(mid, reason, *, field="src", quote="Except Sunday."):
+    return {"macro_id": mid, "reason": reason, "severity": "error",
+            "evidence": {"field": field, "quote": quote, "observed": "原图标牌可见对应文字"}}
+
+
+class FakeModel:
+    def __init__(self):
+        self.calls = Counter()
+        self.payloads = []
+
+    def complete(self, stage, system, payload, image):
+        data = payload["input"]
+        mid = data.get("macro_block", {}).get("macro_id")
+        key = (stage, image.name if image else None, mid)
+        self.calls[key] += 1
+        n = self.calls[key]
+        self.payloads.append((stage, image, payload, system))
+        if stage == "metadata":
+            if image.name == "refused.webp":
+                raise Rejected("refusal", "test refusal")
+            if image.name == "broken.JPG" or n == 1:
+                return {**META, "domain": "Unknown"}
+            return META
+        if stage == "macro_blocks":
+            return BLOCKS
+        if stage == "macro_review":
+            return {"reviewed_macro_ids": [row["macro_id"] for row in data["macro_blocks"]], "issues": [], "transcription_checks": []}
+        if stage == "propositions":
+            if mid == "M1" and n == 1:
+                return {"propositions": [{"src": "Open at 9.", "tgt": "9 点开放。",
+                                          "tags": ["Detail", "Core"]}]}
+            if "coverage_feedback" in payload:
+                assert data["related_blocks"][0]["macro_id"] == "M2"
+                return {"propositions": [{"src": "Open at 9 except Sunday.", "tgt": "除星期日外，9 点开放。",
+                                          "tags": ["Core", "Strict_Num", "Strict_Neg_Logic"]}]}
+            b = data["macro_block"]
+            return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "tags": ["Core"]}]}
+        if stage == "coverage":
+            if "星期日" not in data["propositions"][0]["tgt"]:
+                return {"reviewed_macro_ids": ["M1", "M2"], "issues": [{"macro_id": "M1", "related_macro_ids": ["M2"], "kind": "coverage", "reason": "遗漏例外"}]}
+            return {"reviewed_macro_ids": ["M1", "M2"], "issues": []}
+        if n == 1:
+            return {"additional_info": [{"macro_id": "M1", "pros_id": "P2", "output": "Wrong parent"}]}
+        return {"additional_info": [{"macro_id": "M1", "pros_id": "", "output": "全图相关补充。"}]}
+
+
+class OfflinePipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Keep the small fixtures in the project so verification never needs a delete operation.
+        cls.root = Path(tempfile.mkdtemp(prefix=".offline-", dir=Path(__file__).resolve().parent))
+        cls.images = cls.root / "images"
+        cls.images.mkdir()
+        for name in ("good.png", "broken.JPG", "refused.webp", "ignore.txt"):
+            (cls.images / name).write_bytes(b"offline fixture")
+
+    def test_sample_and_discovery_are_deterministic_and_flat(self):
+        images = discover(self.images)
+        self.assertEqual([p.name for p in images], ["broken.JPG", "good.png", "refused.webp"])
+        self.assertEqual(seed_sample(images, 2, 13), seed_sample(reversed(images), 2, 13))
+        nest = self.root / "nested"
+        (nest / "subdir").mkdir(parents=True)
+        with self.assertRaisesRegex(Invalid, "must be flat"):
+            discover(nest)
+
+    def test_seed_and_production_with_repair_and_failed_samples(self):
+        model = FakeModel()
+        root = self.root / "seed"
+        samples = run(discover(self.images), root, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=2, config={}, progress=lambda _: None)
+        self.assertEqual(validate_output(root), dict(zip(STAGES, [1, 2, 2, 1])))
+        self.assertEqual(model.calls[("metadata", "broken.JPG", None)], 2)
+        self.assertEqual(model.calls[("metadata", "refused.webp", None)], 1)
+        self.assertEqual(model.calls[("propositions", "good.png", "M1")], 3)
+        self.assertEqual(model.calls[("propositions", "good.png", "M2")], 1)
+        self.assertEqual(model.calls[("coverage", "good.png", None)], 2)
+        self.assertIsNone(json.loads((root / "additional_info.jsonl").read_text(encoding="utf-8"))["pros_id"])
+        events = [json.loads(line) for line in (root / "failures.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(events), 8)
+        self.assertFalse(any("sample_id" in json.dumps(p) for _, _, p, _ in model.payloads))
+
+        path = root / "prompt_bundle.json"
+        write_json(path, freeze(samples, 2))
+        bundle, digest = load_bundle(path)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(bundle["error_counts"]["propositions"], {"coverage": 1, "tags": 1})
+        new_model = FakeModel()
+        fresh = self.root / "new.png"
+        fresh.write_bytes(b"offline fixture")
+        new_pipeline = Pipeline(new_model, bundle["prompts"], bundle["examples"], retries=1)
+        run([fresh], self.root / "production", new_pipeline, workers=1, config={}, progress=lambda _: None)
+        self.assertIn("few_shot", new_model.payloads[0][2])
+        self.assertIn("归纳的纠错规则", new_model.payloads[0][3])
+        current_model = FakeModel()
+        current = Pipeline(current_model, bundle["prompts"], bundle["examples"], retries=1)
+        current.apply("metadata", Sample(self.images / "good.png"))
+        self.assertNotIn("few_shot", current_model.payloads[0][2])
+
+    def test_coverage_failure_blocks_additional_info(self):
+        class NeverPass(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "coverage":
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": [{"macro_id": "M1", "related_macro_ids": ["M2"], "kind": "coverage", "reason": "unresolved"}]}
+                return super().complete(stage, system, payload, image)
+
+        s = Sample(self.images / "good.png")
+        pipeline = Pipeline(NeverPass(), PROMPTS, {}, retries=1)
+        for stage in STAGES:
+            pipeline.apply(stage, s)
+        self.assertNotIn("propositions", s.records)
+        self.assertNotIn("additional_info", s.records)
+        self.assertEqual(s.events[-2]["code"], "coverage")
+        self.assertEqual(s.events[-1]["status"], "blocked")
+
+    def test_unsupported_number_role_is_repaired_and_learned(self):
+        class UnsupportedNumber(FakeModel):
+            def complete(self, stage, system, payload, image):
+                data = payload["input"]
+                if stage == "propositions" and data["macro_block"]["macro_id"] == "M1":
+                    value = "标牌上的数字 7" if "coverage_feedback" in payload else "7 是 2 号线"
+                    self.calls[(stage, "M1")] += 1
+                    return {"propositions": [{"src": "7", "tgt": value, "tags": ["Core", "Strict_Num"]}]}
+                if stage == "coverage":
+                    assert image is not None and image.name == "good.png"
+                    issues = []
+                    if "2 号线" in data["propositions"][0]["tgt"]:
+                        issues.append({"macro_id": "M1", "related_macro_ids": [],
+                                       "kind": "unsupported", "reason": "没有线路含义证据"})
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": issues}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "unsupported"
+        model = UnsupportedNumber()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("propositions", "M1")], 2)
+        self.assertEqual(model.calls[("propositions", "good.png", "M2")], 1)
+        self.assertNotIn("2 号线", (target / "propositions.jsonl").read_text(encoding="utf-8"))
+        lessons_path = target / "lessons.json"
+        write_json(lessons_path, collect_lessons(samples))
+        lessons, _ = load_lessons(lessons_path)
+        self.assertEqual(lessons["error_counts"]["propositions"]["unsupported"], 1)
+        self.assertIn("证据不足则中性转录", apply_lessons(lessons)["propositions"])
+        bundle = freeze(samples, 1, lessons=lessons)
+        self.assertEqual(bundle["version"], 6)
+        self.assertNotIn("2 号线", str(bundle["examples"]))
+        old = target / "old.json"
+        write_json(old, {**bundle, "version": 1})
+        with self.assertRaisesRegex(Invalid, "unsupported prompt bundle version"):
+            load_bundle(old)
+
+    def test_missing_review_blocks_seed_but_retains_lessons(self):
+        class IncompleteJudge(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "coverage":
+                    return {"reviewed_macro_ids": ["M1"], "issues": []}
+                return super().complete(stage, system, payload, image)
+
+        sample = Sample(self.images / "good.png")
+        pipeline = Pipeline(IncompleteJudge(), PROMPTS, {}, retries=1)
+        for stage in STAGES:
+            pipeline.apply(stage, sample)
+        self.assertNotIn("propositions", sample.records)
+        self.assertNotIn("additional_info", sample.records)
+        lessons = collect_lessons([sample])
+        self.assertEqual(lessons["error_counts"]["coverage"]["references"], 2)
+        self.assertEqual(collect_lessons([], lessons), lessons)
+        with self.assertRaisesRegex(Invalid, "no seed passed"):
+            freeze([sample], 1, lessons=lessons)
+
+    def test_cli_applies_previous_lessons_and_saves_them_on_no_pass(self):
+        from unittest.mock import patch
+        from huawei_annotator.__main__ import main
+
+        history = Sample(self.images / "good.png")
+        history.note("propositions", "coverage_failed", "unsupported")
+        previous = self.root / "previous.json"
+        write_json(previous, collect_lessons([history]))
+
+        class RejectAll(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "coverage":
+                    return {"reviewed_macro_ids": [], "issues": []}
+                return super().complete(stage, system, payload, image)
+
+            def close(self):
+                pass
+
+        output = self.root / "no_pass"
+        argv = ["seed", "--provider", "deepseek", "--images", str(self.images),
+                "--out", str(output), "--lessons", str(previous), "--allow-api", "--workers", "1"]
+        with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
+            "huawei_annotator.__main__.DeepSeek", return_value=RejectAll(),
+        ) as constructor, patch("sys.stderr"), patch("builtins.print"):
+            self.assertEqual(main(argv), 1)
+        model = constructor.return_value
+        prompt = next(system for stage, _, _, system in model.payloads if stage == "propositions")
+        self.assertIn("证据不足则中性转录", prompt)
+        self.assertFalse((output / "prompt_bundle.json").exists())
+        lessons, _ = load_lessons(output / "lessons.json")
+        self.assertEqual(lessons["error_counts"]["propositions"]["unsupported"], 1)
+        self.assertIn("references", lessons["error_counts"]["coverage"])
+
+    def test_macro_repair_targets_only_bad_block_and_flows_downstream(self):
+        class WrongMacro(FakeModel):
+            def complete(self, stage, system, payload, image):
+                data = payload["input"]
+                if stage == "macro_blocks":
+                    bad = {**BLOCKS["macro_blocks"][1], "ps": "圆形9是出口编号"}
+                    return {"macro_blocks": [BLOCKS["macro_blocks"][0], bad]}
+                if stage == "macro_review":
+                    assert image is not None
+                    block = data["macro_blocks"][1]
+                    issues = [] if "出口" not in block["ps"] else [macro_error("M2", "号码作用无证据", field="ps", quote="出口编号")]
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": issues, "transcription_checks": []}
+                if stage == "macro_repair":
+                    assert image is not None
+                    self.calls[stage] += 1
+                    assert [row["macro_id"] for row in data["macro_blocks"]] == ["M2"]
+                    fixed = {**data["macro_blocks"][0], "ps": "圆形标记显示9"}
+                    if self.calls[stage] == 1:
+                        return {"macro_blocks": [fixed, {**fixed, "macro_id": "M1"}]}
+                    return {"macro_blocks": [fixed]}
+                if stage == "propositions" and data["macro_block"]["macro_id"] == "M2":
+                    assert data["macro_block"]["ps"] == "圆形标记显示9"
+                return super().complete(stage, system, payload, image)
+
+        model = WrongMacro()
+        target = self.root / "macro_repair"
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        sample = samples[0]
+        self.assertEqual(model.calls["macro_repair"], 2)
+        self.assertEqual(sample.data("macro_blocks")[0], {**BLOCKS["macro_blocks"][0], "macro_id": "M1"})
+        self.assertEqual(sample.data("macro_blocks")[1]["ps"], "圆形标记显示9")
+        self.assertNotIn("出口编号", (target / "macro_blocks.jsonl").read_text(encoding="utf-8"))
+        lesson = collect_lessons(samples)
+        self.assertEqual(lesson["error_counts"]["macro_blocks"]["macro_grounding"], 1)
+        self.assertEqual(lesson["error_counts"]["macro_repair"]["references"], 1)
+        bundle = freeze(samples, 1, lessons=lesson)
+        self.assertIn("可见事实和推断", bundle["prompts"]["macro_blocks"])
+        self.assertNotIn("号码作用无证据", str(bundle))
+        self.assertNotIn("圆形9是出口编号", str(bundle))
+        self.assertNotIn("号码作用无证据", str(lesson))
+        log = target / "macro_diagnostics.jsonl"
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0], {"sample_id": "good.png", "macro_id": "M2", "review": 1,
+                                     "reason": "号码作用无证据", "severity": "error",
+                                     "reported_severity": "error", "downgrade": None,
+                                     "evidence": {"field": "ps", "quote": "出口编号", "observed": "原图标牌可见对应文字"},
+                                     "before": {**BLOCKS["macro_blocks"][1], "ps": "圆形9是出口编号"},
+                                     "after": {**BLOCKS["macro_blocks"][1], "ps": "圆形标记显示9"},
+                                     "repair": "generated", "recheck": "not_flagged"})
+        self.assertEqual(sample.macro_diagnostics, [])
+
+    def test_unresolved_macro_is_not_published_or_used(self):
+        class RejectMacros(FakeModel):
+            def complete(self, stage, system, payload, image):
+                data = payload["input"]
+                if stage == "macro_review":
+                    self.calls[stage] += 1
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": [macro_error("M2", "仍有误读")], "transcription_checks": []}
+                if stage == "macro_repair":
+                    return {"macro_blocks": data["macro_blocks"]}
+                return super().complete(stage, system, payload, image)
+
+        model = RejectMacros()
+        target = self.root / "macro_blocked"
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls["macro_review"], 2)
+        self.assertEqual(validate_output(target), dict(zip(STAGES, [1, 0, 0, 0])))
+        self.assertEqual(collect_lessons(samples)["error_counts"]["macro_blocks"]["macro_grounding"], 2)
+        log = target / "macro_diagnostics.jsonl"
+        first, second = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(first["after"], second["before"])
+        self.assertEqual(first["recheck"], "flagged")
+        self.assertEqual(second["repair"], "retry_exhausted")
+        self.assertIsNone(second["after"])
+        self.assertIsNone(second["recheck"])
+
+    def test_macro_review_requires_every_block_once(self):
+        blocks = {"M1": {}, "M2": {}}
+        for ids in (["M1"], ["M1", "M1"], ["M1", "M9"]):
+            with self.subTest(ids=ids), self.assertRaisesRegex(Invalid, "every macro ID exactly once"):
+                parse_review({"reviewed_macro_ids": ids, "issues": []}, blocks)
+
+    def test_macro_repair_rejects_duplicate_and_missing_ids(self):
+        issue = {"macro_id": "M1", "reason": "校对"}
+        blocks = {f"M{i}": {"sample_id": "good.png", "macro_id": f"M{i}", **row}
+                  for i, row in enumerate(BLOCKS["macro_blocks"], 1)}
+        first = {k: v for k, v in blocks["M1"].items() if k != "sample_id"}
+        for rows, issues in [([first, first], [issue]), ([first], [issue, {**issue, "macro_id": "M2"}])]:
+            class BadRepair:
+                def complete(self, *args):
+                    return {"macro_blocks": rows}
+
+            pipeline = Pipeline(BadRepair(), PROMPTS, {}, retries=0)
+            with self.assertRaisesRegex(Invalid, "macro ID"):
+                pipeline.repair_macros(Sample(self.images / "good.png"), META, blocks, issues)
+
+    def test_macro_diagnostics_distinguish_repair_and_recheck_failures(self):
+        for mode in ("repair", "recheck"):
+            class FailingMacro(FakeModel):
+                def complete(self, stage, system, payload, image):
+                    if stage == "macro_review":
+                        self.calls[stage] += 1
+                        if self.calls[stage] > 1:
+                            return {"reviewed_macro_ids": ["M1"], "issues": [], "untrusted": "do not persist"}
+                        return {"reviewed_macro_ids": ["M1", "M2"], "issues": [macro_error("M2", "校对")], "transcription_checks": []}
+                    if stage == "macro_repair":
+                        if mode == "repair":
+                            return {"macro_blocks": [], "untrusted": "do not persist"}
+                        return {"macro_blocks": payload["input"]["macro_blocks"]}
+                    return super().complete(stage, system, payload, image)
+
+            target = self.root / f"diag_failure_{mode}"
+            model = FailingMacro()
+            run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                workers=1, config={}, progress=lambda _: None)
+            text = (target / "macro_diagnostics.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("do not persist", text)
+            row = json.loads(text)
+            if mode == "repair":
+                self.assertEqual(row["repair"], "failed")
+                self.assertEqual(row["repair_error"], "fields")
+                self.assertIsNone(row["after"])
+            else:
+                self.assertEqual(row["repair"], "generated")
+                self.assertIsNotNone(row["after"])
+                self.assertEqual(row["recheck"], "unavailable")
+                self.assertEqual(row["recheck_error"], "fields")
+            self.assertEqual(validate_output(target)["macro_blocks"], 0)
+
+    def test_macro_advisories_do_not_trigger_repair_or_learning(self):
+        class Advisories(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "macro_review":
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": [
+                        {"macro_id": "M1", "severity": "hint", "reason": "仅提示，建议换行", "evidence": None},
+                        macro_error("M2", "引用了底稿不存在的文字", quote="Fonju"),
+                    ], "transcription_checks": []}
+                if stage == "macro_repair":
+                    raise AssertionError("advisories must not consume a repair request")
+                return super().complete(stage, system, payload, image)
+
+        model = Advisories()
+        target = self.root / "macro_advisories"
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(validate_output(target)["macro_blocks"], 2)
+        self.assertNotIn("macro_grounding", collect_lessons(samples)["error_counts"]["macro_blocks"])
+        log = target / "macro_diagnostics.jsonl"
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["severity"] for r in rows], ["hint", "uncertain"])
+        self.assertEqual(rows[1]["reported_severity"], "error")
+        self.assertEqual(rows[1]["downgrade"], "quote_mismatch")
+        self.assertTrue(all(r["repair"] == "not_applicable" and r["after"] is None for r in rows))
+        self.assertNotIn("仅提示", str(freeze(samples, 1)["examples"]))
+
+    def test_macro_evidence_missing_or_empty_is_not_a_hard_error(self):
+        block = {"M2": {"src": "Except Sunday.", "tgt": "星期日除外。", "ps": ""}}
+        cases = [(None, "missing_evidence"),
+                 ({"field": "src", "quote": "Except Sunday.", "observed": ""}, "missing_evidence"),
+                 ({"field": "src", "quote": "", "observed": "原图出现一个明确词组"}, "quote_mismatch"),
+                 ({"field": "ps", "quote": "", "observed": "原图可见地址标志但未描述"}, None)]
+        for evidence, code in cases:
+            issue = {**macro_error("M2", "底稿需要校对"), "evidence": evidence}
+            reply = {"reviewed_macro_ids": ["M2"], "issues": [issue]}
+            [row] = parse_review(reply, block, macro=True)
+            self.assertEqual(row["downgrade"], code)
+            self.assertEqual(row["severity"], "uncertain" if code else "error")
+        with self.assertRaisesRegex(Invalid, "invalid macro issue severity"):
+            parse_review({"reviewed_macro_ids": ["M2"], "issues": [
+                {**macro_error("M2", "校对"), "severity": "unknown"},
+            ]}, block, macro=True)
+
+    def test_critical_hint_is_reread_before_and_after_repair(self):
+        class RemoteControl:
+            def __init__(self, unclear=False):
+                self.calls = []
+                self.unclear = unclear
+
+            def complete(self, stage, system, payload, image):
+                self.calls.append(stage)
+                data = payload["input"]
+                if stage == "metadata":
+                    return META
+                if stage == "macro_blocks":
+                    return {"macro_blocks": [{"src": "밝기/색깔", "tgt": "亮度／颜色", "ps": "左侧黑键"},
+                                             {"src": "온도", "tgt": "温度", "ps": "右侧按键"}]}
+                if stage == "macro_review":
+                    checks = [{"macro_id": "M1", "region": "左侧黑色双行按键"}] if data["macro_blocks"][0]["src"] == "밝기/색깔" else []
+                    hints = [{"macro_id": "M1", "severity": "hint", "evidence": None,
+                              "reason": "建议核对亮度和颜色按键读法"}] if checks else []
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": hints,
+                            "transcription_checks": checks}
+                if stage == "transcription_review":
+                    assert image is not None
+                    [target] = data["targets"]
+                    assert set(target) == {"macro_id", "region", "src"} and target["macro_id"] == "M1"
+                    assert "建议核对" not in str(payload)
+                    quote = target["src"]
+                    return {"readings": [{"macro_id": "M1", "quote": quote,
+                                          "reading": "" if self.unclear else "바람 세기", "reason": "黑键两行白字"}]}
+                if stage == "macro_repair":
+                    [block] = data["macro_blocks"]
+                    assert block["macro_id"] == "M1"
+                    assert data["issues"][0]["evidence"]["observed"] == "바람 세기"
+                    return {"macro_blocks": [{**block, "src": "바람 세기", "tgt": "风量"}]}
+                if stage == "propositions":
+                    block = data["macro_block"]
+                    assert block["src"] in {"바람 세기", "온도"}
+                    return {"propositions": [{"src": block["src"], "tgt": block["tgt"], "tags": ["Core"]}]}
+                if stage == "coverage":
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": []}
+                if stage == "additional_info":
+                    return {"additional_info": []}
+                raise AssertionError(stage)
+
+        from huawei_annotator.model import RequestBudget
+
+        for name in ("verified", "unclear", "budget"):
+            model = RemoteControl(unclear=name == "unclear")
+            backend = RequestBudget(model, 3) if name == "budget" else model
+            target = self.root / f"risk_{name}"
+            samples = run([self.images / "good.png"], target, Pipeline(backend, PROMPTS, {}, retries=1),
+                          workers=1, config={}, progress=lambda _: None)
+            statuses = [json.loads(line) for line in (target / "macro_diagnostics.jsonl").read_text(encoding="utf-8").splitlines()]
+            if name == "verified":
+                self.assertEqual(model.calls.count("transcription_review"), 2)
+                self.assertEqual(model.calls.count("macro_repair"), 1)
+                self.assertEqual([r["transcription_status"] for r in statuses], ["different", "match"])
+                self.assertEqual(statuses[0]["recheck"], "not_flagged")
+                self.assertEqual(validate_output(target)["propositions"], 2)
+                self.assertNotIn("亮度", (target / "propositions.jsonl").read_text(encoding="utf-8"))
+                self.assertEqual(collect_lessons(samples)["error_counts"]["macro_blocks"], {"transcription_grounding": 1})
+            else:
+                self.assertNotIn("macro_repair", model.calls)
+                self.assertNotIn("propositions", model.calls)
+                self.assertEqual(validate_output(target)["macro_blocks"], 0)
+                code = "budget" if name == "budget" else "transcription_unresolved"
+                self.assertEqual(next(e for e in samples[0].events if e["status"] == "failed")["code"], code)
+                if name == "unclear":
+                    self.assertEqual(statuses[0]["transcription_status"], "unclear")
+
+    def test_transcription_checks_require_exact_quotes_and_all_targets(self):
+        blocks = {"M1": {"src": "온도"}, "M2": {"src": "기능"}}
+        row = {"macro_id": "M1", "quote": "온도", "reading": "온도", "reason": "原图可读"}
+        with self.assertRaisesRegex(Invalid, "every requested macro"):
+            parse_transcription_review({"readings": [row]}, {"M1": "left", "M2": "right"}, blocks)
+        row.update(quote="기능", reading="기능")
+        with self.assertRaisesRegex(Invalid, "quote does not match"):
+            parse_transcription_review({"readings": [row]}, {"M1": "left"}, blocks)
+
+
+    def test_transcription_status_is_derived_from_reading(self):
+        targets = {"M1": "左侧按钮"}
+        block = {"M1": {"src": "바람\n세기"}}
+        row = {"macro_id": "M1", "quote": "바람\n세기", "reading": "바람  세기", "reason": "可见两行"}
+        self.assertEqual(parse_transcription_review({"readings": [row]}, targets, block)["M1"]["status"], "match")
+        for reading, expected in [("", "unclear"), ("밝기", "different")]:
+            response = {"readings": [{**row, "reading": reading}]}
+            self.assertEqual(parse_transcription_review(response, targets, block)["M1"]["status"], expected)
+        with self.assertRaisesRegex(Invalid, "quote does not match"):
+            parse_transcription_review({"readings": [{**row, "quote": ""}]}, targets, block)
+        new = {**row, "quote": ""}
+        self.assertEqual(parse_transcription_review({"readings": [new]}, targets, {"M1": {"src": ""}})["M1"]["status"], "different")
+        with self.assertRaisesRegex(Invalid, "fields"):
+            parse_transcription_review({"readings": [{**row, "status": "different"}]}, targets, block)

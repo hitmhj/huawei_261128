@@ -1,0 +1,170 @@
+from collections import Counter
+from dataclasses import replace
+from hashlib import sha256
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from huawei_annotator.__main__ import validate_output
+from huawei_annotator.bundle import load_bundle
+from huawei_annotator.evolution import EvolutionConfig, evolve, sample_batches
+from huawei_annotator.schema import Invalid
+
+
+class ToyModel:
+    def __init__(self, failures=None):
+        self.failures = failures or {}
+        self.calls = []
+        self.review_count = Counter()
+
+    def complete(self, stage, system, payload, image):
+        name = image.name if image else None
+        self.calls.append((stage, name, system, payload))
+        data = payload["input"]
+        if stage == "metadata":
+            return {"lang": {"src": ["en"], "tgt": "zh"}, "domain": "Scene/Sign_Notice"}
+        if stage == "macro_blocks":
+            return {"macro_blocks": [{"src": "Exit 7", "tgt": "7 号出口", "ps": ""}]}
+        if stage == "macro_review":
+            self.review_count[name] += 1
+            issues = [{"macro_id": "M1", "reason": "需要中性描述", "severity": "error", "evidence": {"field": "src", "quote": "Exit 7", "observed": "原图仅有数字7"}}] if self.review_count[name] <= self.failures.get(name, 0) else []
+            return {"reviewed_macro_ids": ["M1"], "issues": issues, "transcription_checks": []}
+        if stage == "macro_repair":
+            return {"macro_blocks": data["macro_blocks"]}
+        if stage == "propositions":
+            return {"propositions": [{"src": "Exit 7", "tgt": "7 号出口", "tags": ["Core", "Strict_Num"]}]}
+        if stage == "coverage":
+            return {"reviewed_macro_ids": ["M1"], "issues": []}
+        if stage == "additional_info":
+            return {"additional_info": []}
+        raise AssertionError(stage)
+
+    def close(self):
+        pass
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class EvolutionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix=".offline-evolve-", dir=Path(__file__).resolve().parent))
+        cls.images = cls.root / "images"
+        cls.images.mkdir()
+        cls.paths = [cls.images / f"{i}.png" for i in range(7)]
+        for path in cls.paths:
+            path.write_bytes(b"mock image")
+        cls.config = EvolutionConfig(batch_size=2, max_rounds=3, seed=11, few_shot=3,
+                                     min_pass_rate=1.0, evolution_requests=80,
+                                     production_requests=80, workers=1, retries=0)
+
+    def execute(self, name, model, *, settings=None, paths=None):
+        target = self.root / name
+        code = evolve(self.paths if paths is None else paths, target, model, settings or self.config,
+                      config={}, progress=lambda _: None)
+        return code, target, read_json(target / "evolution.json")
+
+    def test_sampling_is_repeatable_without_replacement_and_skips_tail(self):
+        first = list(sample_batches(self.paths, 2, 4, 11))
+        second = list(sample_batches(self.paths, 2, 4, 11))
+        self.assertEqual(first, second)
+        self.assertEqual([len(batch) for batch in first], [2, 2, 2])
+        self.assertEqual(len({path for batch in first for path in batch}), 6)
+
+    def test_evolve_freeze_and_produce_includes_all_sampled_images(self):
+        batches = list(sample_batches(self.paths, 2, 3, 11))
+        bad = batches[1][0].name
+        model = ToyModel({bad: 1})
+        code, out, report = self.execute("success", model)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "production_complete")
+        self.assertEqual([r["pass_rate"] for r in report["rounds"]], [1.0, 0.5, 1.0])
+        self.assertEqual([r["qualified"] for r in report["rounds"]], [False, False, True])
+        self.assertEqual(report["frozen"]["round"], 3)
+        self.assertEqual((out / "prompt_bundle.json").read_bytes(),
+                         (out / "round_03" / "input_prompt_bundle.json").read_bytes())
+        self.assertEqual(report["frozen"]["sha256"], sha256((out / "prompt_bundle.json").read_bytes()).hexdigest())
+        bundle, _ = load_bundle(out / "prompt_bundle.json")
+        self.assertIn("可见事实和推断", bundle["prompts"]["macro_blocks"])
+        self.assertEqual(bundle["error_counts"]["macro_blocks"]["macro_grounding"], 1)
+        manifest = read_json(out / "production" / "manifest.json")
+        self.assertEqual(manifest["sample_ids"], [path.name for path in self.paths])
+        self.assertEqual(manifest["config"]["reused_sample_ids"], sorted(path.name for path in batches[2]))
+        self.assertEqual(validate_output(out / "production"), {"metadata": 7, "macro_blocks": 7,
+                                                               "propositions": 7, "additional_info": 0})
+        self.assertEqual(report["requests"]["production"]["used"], 5 * 6)
+        self.assertEqual(report["production"]["reused"], 2)
+        self.assertEqual(model.review_count[bad], 2)
+
+    def test_passing_round_does_not_rewrite_the_frozen_prompt(self):
+        batches = list(sample_batches(self.paths, 2, 3, 11))
+        model = ToyModel({batches[1][0].name: 1})
+        code, out, report = self.execute("pass_with_repair", model, settings=replace(self.config, retries=1))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["frozen"]["round"], 2)
+        self.assertEqual(len(report["rounds"]), 2)
+        bundle, _ = load_bundle(out / "prompt_bundle.json")
+        self.assertEqual(bundle["error_counts"]["macro_blocks"], {})
+        self.assertEqual(read_json(out / "lessons.json")["error_counts"]["macro_blocks"], {"macro_grounding": 1})
+        self.assertFalse((out / "round_03").exists())
+
+    def test_evolution_budget_never_leaks_into_production(self):
+        model = ToyModel()
+        code, out, report = self.execute("evolution_budget", model,
+                                         settings=replace(self.config, evolution_requests=13))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["stop_reason"], "evolution_budget")
+        self.assertEqual(len(model.calls), 13)
+        self.assertEqual(report["requests"]["production"]["used"], 0)
+        self.assertFalse((out / "prompt_bundle.json").exists())
+        self.assertFalse((out / "production").exists())
+
+    def test_production_budget_preserves_reused_rows_without_new_rounds(self):
+        model = ToyModel()
+        code, out, report = self.execute("production_budget", model,
+                                         settings=replace(self.config, production_requests=3))
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "production_partial")
+        self.assertEqual(report["production"]["stop_reason"], "production_budget")
+        self.assertEqual(report["production"]["completed"], 2)
+        self.assertEqual(report["requests"]["production"]["used"], 3)
+        self.assertEqual(len(report["rounds"]), 2)
+        self.assertEqual(validate_output(out / "production")["propositions"], 2)
+
+    def test_insufficient_or_unqualified_batches_do_not_produce(self):
+        model = ToyModel()
+        with self.assertRaisesRegex(Invalid, "two complete mini-batches"):
+            self.execute("insufficient", model, paths=self.paths[:3])
+        self.assertEqual(model.calls, [])
+        for label, max_rounds, count, reason in [("rounds", 2, 7, "round_limit"),
+                                                 ("samples", 3, 5, "sample_exhausted")]:
+            paths = self.paths[:count]
+            batch = list(sample_batches(paths, 2, max_rounds, 11))[1]
+            model = ToyModel({path.name: 20 for path in batch})
+            code, out, report = self.execute(label, model, paths=paths,
+                                             settings=replace(self.config, max_rounds=max_rounds))
+            self.assertEqual(code, 1)
+            self.assertEqual(report["stop_reason"], reason)
+            self.assertFalse((out / "production").exists())
+
+    def test_cli_wires_both_explicit_budgets_to_the_complete_cycle(self):
+        from unittest.mock import patch
+        from huawei_annotator.__main__ import main
+
+        model = ToyModel()
+        out = self.root / "cli"
+        args = ["evolve", "--provider", "deepseek", "--allow-api", "--images", str(self.images),
+                "--out", str(out), "--production-max-requests", "40", "--workers", "1"]
+        with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
+            "huawei_annotator.__main__.DeepSeek", return_value=model,
+        ) as backend, patch("sys.stderr"), patch("builtins.print"):
+            self.assertEqual(main(args), 1)
+            backend.assert_not_called()
+            self.assertEqual(main(args + ["--max-requests", "40"]), 0)
+        report = read_json(out / "evolution.json")
+        self.assertEqual(report["requests"]["evolution"], {"limit": 40, "used": 24})
+        self.assertEqual(report["requests"]["production"], {"limit": 40, "used": 30})
+        self.assertEqual(report["production"]["completed"], 7)
