@@ -150,9 +150,9 @@ output/pilot_01/prompt_bundle.json
 启动后终端会实时显示当前阶段、完成数量、样本相对路径、状态和耗时。例如：
 
 ```text
-STAGE metadata PROGRESS 1/12 | status=accepted | sample=scene/menu_01.jpg | elapsed=6.18s
-STAGE metadata PROGRESS 2/12 | status=failed | sample=document/report_02.png | elapsed=2.75s | code=truncated
-STAGE metadata END | elapsed=21.44s | accepted=11 | failed=1 | blocked=0 | reused=0 | resumed=0 | skipped=0
+阶段 元数据 进度 1/12 | 状态=通过 | 样本=scene/menu_01.jpg | 耗时=6.18秒
+阶段 元数据 进度 2/12 | 状态=失败 | 样本=document/report_02.png | 耗时=2.75秒 | 错误码=truncated
+阶段 元数据 完成 | 耗时=21.44秒 | 通过=11 | 失败=1 | 上游阻塞=0 | 复用=0 | 断点恢复=0 | 终止跳过=0
 ```
 
 状态含义：

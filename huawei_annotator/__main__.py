@@ -199,9 +199,9 @@ def annotate(args, settings):
     if args.command == "seed":
         bundle = freeze(samples, pick(args, "few_shot", pipeline_settings["few_shot"]), lessons=lessons)
         write_json(output / "prompt_bundle.json", bundle)
-        print(f"Frozen examples per stage: {len(bundle['examples']['metadata'])}")
+        print(f"已冻结每阶段示例数：{len(bundle['examples']['metadata'])}")
     completed = sum(STAGES[-1] in sample.records for sample in samples)
-    print(f"Completed {completed}/{len(samples)}; results in {output}")
+    print(f"运行完成 {completed}/{len(samples)}；结果目录：{output}")
     return 0 if completed == len(samples) else 2
 
 
@@ -228,7 +228,7 @@ def main(argv=None):
             return 0
         return annotate(args, settings)
     except (Invalid, Fatal, ImportError, OSError, UnicodeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"错误：{exc}", file=sys.stderr)
         return 1
 
 

@@ -241,8 +241,8 @@ bash scripts/run.sh \
 启动后终端会实时显示每张图片的进度，例如：
 
 ```text
-STAGE metadata PROGRESS 12/120 | status=accepted | sample=scene/menu_01.jpg | elapsed=8.42s
-STAGE metadata PROGRESS 13/120 | status=failed | sample=document/report_03.png | elapsed=3.17s | code=truncated
+阶段 元数据 进度 12/120 | 状态=通过 | 样本=scene/menu_01.jpg | 耗时=8.42秒
+阶段 元数据 进度 13/120 | 状态=失败 | 样本=document/report_03.png | 耗时=3.17秒 | 错误码=truncated
 ```
 
 相同内容会写入 `output/RUN_NAME/progress.log`。阶段结束时的汇总包含 accepted、failed、blocked、reused、resumed、skipped 数量；结构事件仍保存在 `events.jsonl`。

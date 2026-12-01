@@ -11,12 +11,12 @@ while (($#)); do
     --config) CONFIG=${2:?missing config}; shift 2 ;;
     -h|--help)
       cat <<'EOF'
-Usage:
+用法：
   bash scripts/run.sh --allow-api
   bash scripts/run.sh --mode validate --run output/RUN_NAME
   bash scripts/run.sh --mode viewer --run output/RUN_NAME
 
-Default mode is evolve. Other seed/produce options are passed to the Python CLI.
+默认模式为 evolve；seed、produce 等参数会继续传给 Python 命令行。
 EOF
       exit 0
       ;;

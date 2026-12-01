@@ -83,7 +83,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
         round_dir = output / f"round_{number:02d}"
         digest = bundle_digest(active) if active is not None else None
         prompts, examples = (active["prompts"], active["examples"]) if active else (apply_lessons(lessons), {})
-        progress(f"Evolution round {number}: processing {len(batch)} images")
+        progress(f"进化第 {number} 轮：开始处理 {len(batch)} 张图片")
         first_count = evolution_budget.used
         samples = run(batch, round_dir, Pipeline(evolution_budget, prompts, examples, retries=settings.retries),
                       settings.workers, image_root=image_root, config={**config, "phase": "evolution", "round": number,
@@ -122,7 +122,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
     write_json(output / "lessons.json", lessons)
     if frozen is None:
         report["status"] = "not_promoted"
-        progress(f"Evolution stopped without production: {stop}")
+        progress(f"进化停止，未进入全量生产：原因={stop}")
         return 1
 
     number, before, accepted = winner
@@ -130,7 +130,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
     write_json(output / "prompt_bundle.json", frozen)
     report["frozen"] = {"round": number, "sha256": digest, "version": frozen["version"]}
     reuse = {s.sid: s for s in accepted if stamp(s.image) == before[s.sid]}
-    progress(f"Frozen candidate from round {number}; producing {len(images)} images ({len(reuse)} reused)")
+    progress(f"第 {number} 轮候选已冻结；开始全量生产 {len(images)} 张图片，复用 {len(reuse)} 张")
     samples = run(images, output / "production",
                   Pipeline(production_budget, frozen["prompts"], frozen["examples"], retries=settings.retries),
                   settings.workers, image_root=image_root, config={**config, "phase": "production", "prompt_bundle_sha256": digest,
@@ -143,5 +143,5 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
                             "stop_reason": "completed" if full else (
                                 "production_budget" if exhausted(samples) else "sample_failures")}
     report["status"] = "production_complete" if full else "production_partial"
-    progress(f"Production completed {completed}/{len(images)}; results in {output / 'production'}")
+    progress(f"全量生产完成 {completed}/{len(images)}；结果目录 {output / 'production'}")
     return 0 if full else 2

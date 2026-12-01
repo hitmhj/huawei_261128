@@ -14,7 +14,16 @@ from .model import Model, Rejected, VISION_STAGES
 from .prompts import ADVICE
 from .schema import (Invalid, MEDIA, SCORING, STAGES, keys, require, rows, sample_id,
                      string, validate_links, validate_row)
-from .viewer import build_viewer, make_context
+from .viewer import STAGE_LABELS, build_viewer, make_context
+
+STATUS_LABELS = {
+    "accepted": "通过",
+    "failed": "失败",
+    "blocked": "上游阻塞",
+    "reused": "复用",
+    "resumed": "断点恢复",
+    "skipped": "终止跳过",
+}
 
 
 def discover(directory: Path):
@@ -435,11 +444,12 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
             progress_log.write(line + "\n")
             progress_log.flush()
 
-        emit(f"RUN START | output={output} | images={image_root} | samples={len(samples)} "
-             f"| workers={workers} | model={config.get('api', {}).get('model', 'unknown')}")
+        emit(f"运行开始 | 输出目录={output} | 图片目录={image_root} | 样本数={len(samples)} "
+             f"| 并发数={workers} | 模型={config.get('api', {}).get('model', '未知')}")
         for stage in STAGES:
             stage_started = time.monotonic()
-            emit(f"STAGE {stage} START | total={len(samples)} | workers={workers}")
+            label = STAGE_LABELS[stage]
+            emit(f"阶段 {label} 开始 | 总数={len(samples)} | 并发数={workers}")
             stage_events = []
             outcomes = Counter()
             resolved = 0
@@ -472,9 +482,10 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                     pool, apply, samples, max(workers, 2 * workers)):
                 resolved += 1
                 outcomes[status] += 1
-                suffix = f" | code={code}" if code else ""
-                emit(f"STAGE {stage} PROGRESS {resolved}/{len(samples)} "
-                     f"| status={status} | sample={s.sid} | elapsed={elapsed:.2f}s{suffix}")
+                suffix = f" | 错误码={code}" if code else ""
+                emit(f"阶段 {label} 进度 {resolved}/{len(samples)} "
+                     f"| 状态={STATUS_LABELS.get(status, status)} | 样本={s.sid} "
+                     f"| 耗时={elapsed:.2f}秒{suffix}")
                 append_jsonl(output / "events.jsonl", s.events[start:])
                 stage_events.extend(s.events[start:])
                 if s.macro_diagnostics:
@@ -486,10 +497,10 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                              "failed": stats["failed"], "blocked": stats["blocked"],
                              "reused": outcomes["reused"], "resumed": outcomes["resumed"],
                              "skipped": outcomes["skipped"]}
-            emit(f"STAGE {stage} END | elapsed={time.monotonic() - stage_started:.2f}s "
-                 f"| accepted={counts[stage]['accepted']} | failed={counts[stage]['failed']} "
-                 f"| blocked={counts[stage]['blocked']} | reused={counts[stage]['reused']} "
-                 f"| resumed={counts[stage]['resumed']} | skipped={counts[stage]['skipped']}")
+            emit(f"阶段 {label} 完成 | 耗时={time.monotonic() - stage_started:.2f}秒 "
+                 f"| 通过={counts[stage]['accepted']} | 失败={counts[stage]['failed']} "
+                 f"| 上游阻塞={counts[stage]['blocked']} | 复用={counts[stage]['reused']} "
+                 f"| 断点恢复={counts[stage]['resumed']} | 终止跳过={counts[stage]['skipped']}")
     tables = {stage: [row for s in samples for row in s.records.get(stage, ())] for stage in STAGES}
     validate_links(tables)
     write_jsonl(output / "failures.jsonl", (e for s in samples for e in s.events
@@ -498,8 +509,8 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                                          "completed": counts[STAGES[-1]]["accepted"]})
     viewer = build_viewer(output, image_root=image_root, context=context)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    final_line = (f"{stamp} RUN COMPLETE | completed={counts[STAGES[-1]]['accepted']}/{len(samples)} "
-                  f"| viewer={viewer}")
+    final_line = (f"{stamp} 运行完成 | 完成={counts[STAGES[-1]]['accepted']}/{len(samples)} "
+                  f"| 审阅页面={viewer}")
     progress(final_line)
     with (output / "progress.log").open("a", encoding="utf-8") as stream:
         stream.write(final_line + "\n")
