@@ -25,19 +25,21 @@
     "time": "02:00:00"
   },
   "api": {
-    "provider": "openai_compatible",
+    "provider": "hm_aigc",
     "base_url": "https://api.deepseek.com",
     "endpoint": "/chat/completions",
-    "model": "deepseek-flash",
-    "judge_model": "deepseek-flash",
+    "model": "gpt-5.6-sol",
+    "judge_model": "gpt-5.6-sol",
     "api_key_env": "DEEPSEEK_API_KEY",
     "api_key_file": ".secrets/deepseek_api_key",
-    "timeout_seconds": 120.0,
+    "model_agent": "yibu",
+    "sub_account_name": "",
+    "timeout_seconds": 300.0,
     "max_tokens": 16384,
     "max_image_bytes": 5000000,
     "image_detail": "high",
-    "response_format": {"type": "json_object"},
-    "extra_body": {"thinking": {"type": "disabled"}},
+    "response_format": null,
+    "extra_body": {},
     "headers": {}
   }
 }

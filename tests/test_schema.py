@@ -65,7 +65,9 @@ class SchemaTests(unittest.TestCase):
 
     def test_file_id_path_guard_and_visual_only_macro(self):
         validate_row("macro_blocks", MACRO)
-        for name in ("../example.png", "/example.png", "folder/example.png", "C:\example.png", "x.txt"):
+        validate_row("metadata", {**META, "sample_id": "scene/menu/example.png"})
+        for name in ("../example.png", "/example.png", "./folder/example.png",
+                     "folder//example.png", "C:\\example.png", "x.txt"):
             with self.assertRaisesRegex(Invalid, "sample_id"):
                 validate_row("metadata", {**META, "sample_id": name})
         with self.assertRaisesRegex(Invalid, "paired src/tgt"):

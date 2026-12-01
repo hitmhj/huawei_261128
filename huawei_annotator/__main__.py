@@ -14,12 +14,15 @@ from .config import CONFIG_DIR, PROJECT, load_control
 from .evolution import EvolutionConfig, evolve
 from .model import Fatal, RequestBudget
 from .pipeline import Pipeline, discover, run, seed_sample
+from .prompts import PROMPTS
+from .viewer import build_viewer, make_context
 from .schema import Invalid, STAGES, keys, parse_json, require, validate_links
 
 PIPELINE_KEYS = {"image_dir", "output_root", "run_name", "prompt_bundle", "lessons", "workers",
                  "max_retries", "resume", "seed", "sample_size", "few_shot", "max_rounds",
                  "min_pass_rate", "max_requests", "production_max_requests"}
-API_KEYS = {"provider", "base_url", "endpoint", "model", "judge_model", "api_key_env", "api_key_file",
+API_KEYS = {"provider", "base_url", "endpoint", "model", "judge_model", "model_agent",
+            "sub_account_name", "api_key_env", "api_key_file",
             "timeout_seconds", "max_tokens", "max_image_bytes", "image_detail", "response_format",
             "extra_body", "headers"}
 
@@ -48,7 +51,7 @@ def parser():
                             ("produce", "annotate all images with a frozen prompt bundle"),
                             ("evolve", "improve on small batches, freeze, and produce once")]:
         worker = sub.add_parser(name, help=help_text)
-        worker.add_argument("--images", help="flat image directory inside the project")
+        worker.add_argument("--images", help="recursively scanned image directory inside the project")
         worker.add_argument("--out", help="run name or directory under the configured output root")
         worker.add_argument("--workers", type=bounded(1, 64))
         worker.add_argument("--max-retries", type=bounded(0, 8))
@@ -70,7 +73,11 @@ def parser():
     cycle.add_argument("--min-pass-rate", type=pass_rate)
     cycle.add_argument("--production-max-requests", type=bounded(1, 1_000_000))
     sub.choices["produce"].add_argument("--prompt-bundle")
-    sub.add_parser("validate", help="check JSONL structure and references offline").add_argument("--run", required=True)
+    validate = sub.add_parser("validate", help="check JSONL structure and references offline")
+    validate.add_argument("--run", required=True)
+    viewer = sub.add_parser("viewer", help="build an offline HTML annotation viewer")
+    viewer.add_argument("--run", required=True)
+    viewer.add_argument("--images", help="override the image root stored in the manifest")
     return p
 
 
@@ -145,8 +152,11 @@ def annotate(args, settings):
     config = {"command": args.command, "images": images.relative_to(PROJECT).as_posix(),
               "workers": workers, "max_retries": retries, "max_requests": max_requests,
               "api": {"provider": api["provider"], "base_url": api["base_url"], "model": api["model"],
-                      "judge_model": api["judge_model"], "max_tokens": api["max_tokens"]},
-              "api_settings_sha256": fingerprint(api), "bundle_schema_version": BUNDLE_VERSION,
+                      "judge_model": api["judge_model"], "model_agent": api["model_agent"],
+                      "max_tokens": api["max_tokens"]},
+              "api_settings_sha256": fingerprint({key: value for key, value in api.items() if key not in {
+                  "sub_account_name", "api_key_env", "api_key_file", "timeout_seconds", "headers"}}),
+              "bundle_schema_version": BUNDLE_VERSION,
               "control_versions": controls, "control_sha256": digests}
     examples, previous, evolution_settings = {}, None, None
     resume = pipeline_settings["resume"] and not args.fresh
@@ -185,10 +195,10 @@ def annotate(args, settings):
     try:
         if evolution_settings is not None:
             return evolve(paths, output, backend, evolution_settings, config=config,
-                          previous=previous, resume=resume)
+                          image_root=images, previous=previous, resume=resume)
         model = backend if max_requests is None else RequestBudget(backend, max_requests)
         samples = run(paths, output, Pipeline(model, prompts, examples, retries=retries),
-                      workers, config=config, resume=resume)
+                      workers, config=config, image_root=images, resume=resume)
     finally:
         backend.close()
     lessons = collect_lessons(samples, previous)
@@ -206,10 +216,22 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         settings = load_settings(args.config)
-        if args.command == "validate":
+        if args.command in {"validate", "viewer"}:
             output = output_path(args.run, settings["pipeline"]["output_root"])
-            counts = validate_output(output)
-            print(json.dumps({"structurally_valid": True, "rows": counts}, ensure_ascii=False))
+            if args.command == "validate":
+                counts = validate_output(output)
+                print(json.dumps({"structurally_valid": True, "rows": counts}, ensure_ascii=False))
+                return 0
+            manifest_path = output / "manifest.json"
+            require(manifest_path.is_file(), "viewer", "run has no manifest.json")
+            manifest = parse_json(manifest_path.read_text(encoding="utf-8"))
+            image_value = args.images or manifest.get("config", {}).get("images")
+            require(image_value, "viewer", "image root is not configured")
+            context_path = output / "run_context.json"
+            context = (parse_json(context_path.read_text(encoding="utf-8"))
+                       if context_path.exists() else make_context(PROMPTS, settings["api"]))
+            path = build_viewer(output, image_root=inside_project(image_value), context=context)
+            print(path)
             return 0
         return annotate(args, settings)
     except (Invalid, Fatal, ImportError, OSError, UnicodeError) as exc:

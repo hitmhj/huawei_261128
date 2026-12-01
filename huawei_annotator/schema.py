@@ -77,10 +77,13 @@ def identifier(value, field, prefix):
 
 
 def sample_id(value):
-    require(isinstance(value, str) and value not in {"", ".", ".."}
-            and not any(ord(c) < 32 or c in "/\\" for c in value)
-            and PurePosixPath(value).suffix.lower() in MEDIA,
-            "ids", "sample_id must be a supported image filename at the dataset root")
+    path = PurePosixPath(value) if isinstance(value, str) else None
+    require(path is not None and value not in {"", "."}
+            and not path.is_absolute() and value == path.as_posix()
+            and not any(part in {"", ".", ".."} for part in path.parts)
+            and not any(ord(c) < 32 or c == "\\" for c in value)
+            and path.suffix.lower() in MEDIA,
+            "ids", "sample_id must be a normalized relative image path")
 
 
 def validate_row(stage, row):

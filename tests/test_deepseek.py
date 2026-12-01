@@ -14,6 +14,8 @@ from huawei_annotator.schema import Invalid
 class APIClientTests(unittest.TestCase):
     def setUp(self):
         self.settings = deepcopy(load_control("settings")["api"])
+        self.settings.update(provider="openai_compatible", response_format={"type": "json_object"},
+                            extra_body={"thinking": {"type": "disabled"}})
         self.env = patch.dict("os.environ", {"DEEPSEEK_API_KEY": "offline-test-value"})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -69,6 +71,35 @@ class APIClientTests(unittest.TestCase):
                 read_credential(self.settings, Path("missing-credential-test"))
 
 
+    def test_hm_aigc_uses_configured_account_agent_and_vision_message(self):
+        settings = deepcopy(self.settings)
+        settings.update(provider="hm_aigc", sub_account_name="一", model_agent="yibu")
+        client = APIClient(settings)
+        self.addCleanup(client.close)
+        fake = Mock()
+        fake.aigc_managed.return_value = {"choices": [{"finish_reason": "stop",
+                                                       "message": {"content": '{"ok":true}'}}]}
+        client._aigc = fake
+        with patch.object(Path, "open", mock_open(read_data=b"test")):
+            self.assertEqual(client.complete("metadata", "system prompt", {"input": {}},
+                                             Path("private-name.png")), {"ok": True})
+        kwargs = fake.aigc_managed.call_args.kwargs
+        self.assertEqual(kwargs["sub_account_name"], "一")
+        self.assertEqual(kwargs["model_agent"], "yibu")
+        self.assertEqual(kwargs["timeout"], settings["timeout_seconds"])
+        content = kwargs["req_data"]["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        self.assertIn("system prompt", content[0]["text"])
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertNotIn("private-name.png", str(kwargs))
+
+    def test_hm_aigc_requires_an_account_before_importing_provider(self):
+        settings = deepcopy(self.settings)
+        settings.update(provider="hm_aigc", sub_account_name="")
+        client = APIClient(settings)
+        self.addCleanup(client.close)
+        with self.assertRaisesRegex(Fatal, "sub_account_name"):
+            client._request({"model": settings["model"], "messages": []})
 class BudgetTests(unittest.TestCase):
     def test_shared_hard_budget_across_workers(self):
         backend = Mock()

@@ -56,7 +56,7 @@
 - `min_pass_rate` 是通过自动流程的样本比例，不是人工准确率。
 - `additional_info` 由模型补充，不表示调用过检索，也不天然具有外部事实可靠性。
 - 评分量表中的三个评估方面用于形成一个 `interp_score`，不是三个独立输出分数。
-- 默认 API 实现是 OpenAI 兼容传输，真实服务上线前仍需要按实际接口说明验证。
+- 默认 API 实现是公司 `hm_aigc` 封装；需在 HPC 环境中提供 `hmwrangler`/`hmwrangler_init`。
 
 ## 2. 五分钟启动教程
 
@@ -73,7 +73,7 @@ git status --short
 
 ### 2.2 检查运行环境
 
-默认使用已有 Conda 环境 `/home/huijma/miniconda3/envs/DL`，Python 3.10。核心流程只使用 Python 标准库，不需要额外安装包。
+默认使用已有 Conda 环境 `/home/huijma/miniconda3/envs/DL`，Python 3.10。离线管线主要使用 Python 标准库；默认 `hm_aigc` 还需要环境中提供 `hmwrangler` 和 `hmwrangler_init`。
 
 ```bash
 /home/huijma/miniconda3/envs/DL/bin/python -B -m huawei_annotator --help
@@ -84,32 +84,45 @@ bash -n scripts/run.sh scripts/annotate.sbatch
 
 ### 2.3 准备输入图片
 
-默认放在项目内 `images/`。输入目录必须平铺，不能包含子目录或符号链接。支持：
+默认放在项目内 `images/`。目录可以任意嵌套，程序会递归查找所有图片，不会改动原目录结构。支持：
 
 ```text
 .png .jpg .jpeg .gif .webp
 ```
 
-也可以使用其他项目内平铺目录，例如：
+符号链接文件和符号链接目录会跳过，避免循环扫描或越界读取。也可以使用其他项目内目录：
 
 ```bash
-bash scripts/run.sh --mode evolve --images pilot_inputs/my_batch --out trial_01 --allow-api
+bash scripts/run.sh --mode evolve --images dataset/batch_01 --out trial_01 --allow-api
 ```
 
-`sample_id` 是输入目录内的文件名（含后缀）。完整相对路径由输出 manifest 中的 `config.images` 与 `sample_id` 共同确定。模型请求不会收到文件名或磁盘路径。
+`sample_id` 是图片相对于图片根目录的 POSIX 路径。例如：
 
-### 2.4 配置模型与密钥
-
-编辑 `configs/settings.json` 中的模型、endpoint 和预算。默认从环境变量读取密钥：
-
-```bash
-read -rsp 'API key: ' DEEPSEEK_API_KEY
-export DEEPSEEK_API_KEY
-printf '\n'
+```text
+images/scene/menu/photo_01.jpg  →  scene/menu/photo_01.jpg
 ```
 
-也可以使用项目内 `.secrets/deepseek_api_key`，但不要通过命令行参数传递密钥。目录和文件必须分别限制为当前用户所有的 `0700` 和 `0600`。
+完整路径由 `manifest.json` 中的 `config.images` 与 `sample_id` 拼接得到。检查点文件名使用 `sample_id` 的摘要，不会在检查点目录中直接创建多层子目录。模型请求仍然不会收到文件名或磁盘路径。
+### 2.4 配置模型与账号
 
+编辑 `configs/settings.json`：
+
+```json
+{
+  "provider": "hm_aigc",
+  "model": "gpt-5.6-sol",
+  "judge_model": "gpt-5.6-sol",
+  "model_agent": "yibu",
+  "sub_account_name": "填写你的账号名",
+  "timeout_seconds": 300.0
+}
+```
+
+`sub_account_name` 是 `hm_aigc.aigc_managed()` 的账号参数，写在统一配置文件中，不需要写进源码或命令行。`hmwrangler` 负责其内部鉴权；本项目不会把账号凭据、请求体或完整图片写入日志。
+
+当前 `DL` 环境尚未检测到 `hmwrangler`，需要由提供该模块的团队把它安装到同一个 Conda 环境，或按内部方式配置 `PYTHONPATH`。只有 `provider=hm_aigc` 时会延迟导入该模块，缺失时会给出明确错误。
+
+仍然兼容 `provider=openai_compatible`。该模式继续从 `api_key_env` 或受保护的 `api_key_file` 读取密钥，要求目录 `0700`、文件 `0600`。
 ### 2.5 先检查，再提交
 
 ```bash
@@ -171,7 +184,8 @@ huawei_261128/
 │   ├── model.py                  # 通用模型接口、预算和图片编码
 │   ├── pipeline.py               # 四阶段处理、审查、返工和并发调度
 │   ├── prompts.py                # 从 JSON 构建运行期 Prompt
-│   └── schema.py                 # JSON、字段、评分、ID 和引用硬校验
+│   ├── schema.py                 # JSON、字段、评分、ID 和引用硬校验
+│   └── viewer.py                 # 单文件 HTML 标注审阅页生成器
 ├── scripts/
 │   ├── run.sh                    # 一键启动、dry-run、离线校验和 Slurm 提交
 │   └── annotate.sbatch           # 计算节点环境、日志信息和 Python 入口
@@ -179,8 +193,9 @@ huawei_261128/
     ├── test_deepseek.py          # 统一 API 与线程安全请求预算测试
     ├── test_evolution.py         # Prompt 迭代、全量生产及整轮续跑测试
     ├── test_model.py             # 图片编码和异常输入测试
-    ├── test_pipeline.py          # 四阶段门禁、返工、恢复与 CLI 测试
-    └── test_schema.py            # 新评分、JSON、唯一性和引用测试
+    ├── test_pipeline.py          # 四阶段门禁、返工、递归路径、恢复与 CLI 测试
+    ├── test_schema.py            # 新评分、JSON、唯一性和引用测试
+    └── test_viewer.py            # HTML 图片、模型和 Prompt 展示测试
 ```
 
 以下是本地运行目录，不属于源码：
@@ -213,7 +228,7 @@ output/tests/           # CLI 离线测试产物，不提交
 
 `__main__.py` 负责：
 
-- 解析 `seed / produce / evolve / validate` 命令。
+- 解析 `seed / produce / evolve / validate / viewer` 命令。
 - 读取 `configs/settings.json`，并让 CLI 参数覆盖默认值。
 - 限制配置、输入和输出路径，要求输出位于配置的 output root 下。
 - 检查 `--allow-api` 和 `SLURM_JOB_ID`，防止误在登录节点执行真实请求。
@@ -248,6 +263,7 @@ output/tests/           # CLI 离线测试产物，不提交
 - `config.py`：从 `configs/` 读取版本化 JSON，并提供排序后的稳定 JSON 用于摘要。
 - `prompts.py`：组合基础 Prompt、领域列表和经验回流文本；不包含实际 Prompt 内容。
 - `deepseek.py`：兼容旧调用名称，网络请求仍委托 `APIClient`，没有第二套传输逻辑。
+- `viewer.py`：把运行目录中的四阶段结果、原图引用、模型信息和实际 Prompt 生成单文件 `viewer.html`。
 - `scripts/run.sh`：推荐的人机入口；`annotate.sbatch` 是 Slurm 执行包装。
 
 ## 5. 输入、输出与数据 Schema
@@ -260,7 +276,7 @@ output/tests/           # CLI 离线测试产物，不提交
 
 - `lang.src` 为一个或多个去重语言代码。
 - 无法识别语言或没有文字时，`und` 只能单独使用。
-- `lang.tgt` 固定为 `zh`。
+- `lang.tgt` 固定为 `zh`。`sample_id` 允许使用嵌套相对路径，但不能是绝对路径，也不能包含 `..`、`.` 或反斜线。
 - `domain` 必须精确匹配 `taxonomy.json` 的 16 个子类之一。
 
 ### 5.2 粗块 `macro_blocks.jsonl`
@@ -390,7 +406,7 @@ JSONL 引用完整性检查 → 发布
 
 | 参数 | 默认值 | 作用 |
 | --- | ---: | --- |
-| `image_dir` | `images` | 默认平铺输入目录 |
+| `image_dir` | `images` | 默认递归扫描的图片根目录 |
 | `output_root` | `output` | 所有新版运行产物的根目录 |
 | `run_name` | `evolve_01` | CLI 未指定 `--out` 时的运行名 |
 | `prompt_bundle` | `null` | `produce` 默认 Prompt 包路径 |
@@ -412,13 +428,15 @@ JSONL 引用完整性检查 → 发布
 
 | 参数 | 作用 |
 | --- | --- |
-| `provider` | 当前为 `openai_compatible` |
+| `provider` | `hm_aigc`（公司封装）或 `openai_compatible` |
 | `base_url` / `endpoint` | 服务地址和路径，运行时拼接 |
 | `model` | 元数据、粗块、命题、返工和额外信息模型 |
 | `judge_model` | 粗块审查、转录复核和覆盖质检模型 |
+| `model_agent` | `hm_aigc` 的模型代理，默认 `yibu` |
+| `sub_account_name` | `hm_aigc` 的账号名，由使用者在配置文件中填写 |
 | `api_key_env` | 密钥环境变量名称，不是密钥本身 |
 | `api_key_file` | 可选的项目内私有密钥文件 |
-| `timeout_seconds` | 单次 HTTP 超时 |
+| `timeout_seconds` | 单次 API 调用超时；`hm_aigc` 默认 300 秒 |
 | `max_tokens` | 单次模型生成的 token 上限 |
 | `max_image_bytes` | 单图字节上限，默认 5,000,000 |
 | `image_detail` | OpenAI 兼容图片细节参数 |
@@ -442,10 +460,10 @@ JSONL 引用完整性检查 → 发布
 output/RUN_NAME/
 ├── manifest.json
 └── checkpoints/
-    ├── metadata/SAMPLE_ID.json
-    ├── macro_blocks/SAMPLE_ID.json
-    ├── propositions/SAMPLE_ID.json
-    └── additional_info/SAMPLE_ID.json
+    ├── metadata/SAMPLE_HASH.json
+    ├── macro_blocks/SAMPLE_HASH.json
+    ├── propositions/SAMPLE_HASH.json
+    └── additional_info/SAMPLE_HASH.json
 ```
 
 每个检查点包含运行格式版本、阶段、样本、图片文件属性、上游记录摘要、状态、已校验记录、事件和私有诊断。检查点只通过临时文件原子替换，不会把写了一半的 JSON 当作已完成。
@@ -474,28 +492,48 @@ bash scripts/run.sh --mode evolve --images images --out evolve_01 --allow-api
 
 ## 10. 统一 API 接入方式
 
-唯一网络文件是 `huawei_annotator/api_client.py`。其他代码只依赖：
+唯一网络与平台适配文件是 `huawei_annotator/api_client.py`。其他代码只依赖：
 
 ```python
 APIClient.complete(stage, system, payload, image) -> dict
 ```
 
-适配新服务时按以下顺序处理：
+### 10.1 `hm_aigc` 模式
 
-1. 在 `configs/settings.json` 配置 `base_url`、`endpoint`、模型名和鉴权环境变量名。
-2. 若请求结构不同，修改 `complete()` 中的请求构造；保持对外方法签名不变。
-3. 修改 `_request()` 的实际传输，不打印请求头、密钥或完整图像请求。
-4. 修改 `_response_text()` 的文本提取、截断、拒绝和限流状态映射。
-5. 在 `tests/test_deepseek.py` 中使用模拟响应验证，不需要真实网络。
-6. 最后用单张已授权图片和独立输出目录进行 Slurm 小批验证。
+默认模式使用公司封装：
+
+```python
+result = hm_aigc.aigc_managed(
+    model_agent=settings["model_agent"],
+    req_data=request_body,
+    sub_account_name=settings["sub_account_name"],
+    model=model_name,
+    timeout=settings["timeout_seconds"],
+)
+```
+
+请求体使用 OpenAI 风格的 `model` + `messages`。Prompt、JSON 输入和图片放在同一条 user message 中；质检阶段自动使用 `judge_model`。`hmwrangler` 通过延迟导入加载，因此普通离线测试不需要安装它。
+
+`sub_account_name` 为空时会在发请求前报配置错误。不要把账号凭据写入源码、Prompt、README、manifest 或 HTML。
+
+### 10.2 `openai_compatible` 模式
+
+该模式使用 `base_url + endpoint`、Bearer 密钥和 `response_format`。密钥来自 `api_key_env` 或受保护的 `api_key_file`。实际请求头、请求体和完整图片不会写入日志。
+
+### 10.3 接入新平台
+
+1. 在 `configs/settings.json` 配置 provider、模型和平台参数。
+2. 保持 `APIClient.complete()` 接口不变，只修改请求构造和 `_request()`。
+3. 在 `_response_text()` 映射拒绝、截断、限流和空响应。
+4. 用模拟模块或模拟 HTTP 增加离线测试，不调用真实服务。
+5. 最后用单张已授权图片和独立输出目录进行 Slurm 小批验证。
 
 异常分类约定：
 
 - `connection / transient_api`：可重试的连接或临时服务错误。
 - `truncated / json / fields / scoring / tags`：响应不符合输出契约，可尝试重新生成。
 - `refusal / image / request`：样本级终止失败，不在续跑中反复请求。
-- `Fatal`：配置、鉴权或服务协议错误，应停止整个运行并排查。
-
+- `Fatal`：配置、账号、依赖或服务协议错误，应停止整个运行并排查。
 ## 11. 常用命令与参数
 
 ### 11.1 默认一键进化
@@ -540,14 +578,29 @@ bash scripts/run.sh --mode evolve --images images --out evolve_02 \
 - `--config configs/another.json`：使用另一份位于 `configs/` 的设置文件。
 - `--dry-run`：只打印将运行的命令，不提交作业，也不发送图片。
 
-### 11.5 离线结构校验
+### 11.5 离线结构校验与 HTML 审阅
 
 ```bash
 bash scripts/run.sh --mode validate --out output/full_01
-bash scripts/run.sh --mode validate --out output/evolve_01/production
+bash scripts/run.sh --mode viewer --out output/full_01
 ```
 
-校验不需要 API，只检查已发布四份 JSONL 的结构、评分、唯一性和引用，不重新进行模型语义判断，也不代替完成率检查。
+每次正常完成标注会同时生成 `viewer.html`。也可以对已有输出重新生成 HTML：
+
+```bash
+bash scripts/run.sh --mode viewer --out output/evolve_01/production
+```
+
+HTML 页面按样本和阶段展示原图、原文与译文、摘要二分类、1–5 分重要度、红线标签、额外信息，以及对应标注/质检模型和完整 Prompt。页面是单个 HTML 文件，不依赖网络或前端库。
+
+图片仍保留在原目录。查看 HTML 时需要保持运行目录与图片根目录的相对位置；如果移动了图片，用以下方式指定新根目录：
+
+```bash
+bash scripts/run.sh --mode viewer --images /home/huijma/projects/huawei_261128/images \
+  --out output/full_01
+```
+
+`validate` 不需要 API，只检查已发布四份 JSONL 的结构、评分、唯一性和引用，不重新进行模型语义判断。
 
 ## 12. 输出目录详解
 
@@ -559,7 +612,10 @@ output/RUN_NAME/
 ├── macro_blocks.jsonl
 ├── propositions.jsonl
 ├── additional_info.jsonl
-├── manifest.json             # 输入、控制摘要、图片属性与样本列表
+├── manifest.json             # 输入根目录、控制摘要、相对路径样本列表
+├── run_context.json          # 本次实际 Prompt、模型与阶段映射
+├── viewer.html               # 可直接打开的标注审阅页
+├── viewer_manifest.json      # HTML 样本数和缺失图片提示
 ├── summary.json              # 各阶段接受/失败/阻塞数量
 ├── events.jsonl              # 尝试、覆盖失败、终止和阻塞事件
 ├── failures.jsonl            # 最终失败/阻塞的子集
@@ -612,6 +668,9 @@ bash scripts/run.sh --dry-run --mode evolve --images images --out check_only --a
 - 原图发送范围、文件名隔离、API 错误和线程安全预算。
 - 粗块证据门禁、关键文字重读、定向返工和覆盖复检。
 - Prompt 候选验证、达标冻结、预算隔离和全量样本复用。
+- `hm_aigc` 账号参数、模型代理、图片消息和缺失依赖错误。
+- 递归图片目录、相对路径 `sample_id` 与防路径穿越。
+- HTML 中的图片相对路径、标注、模型和 Prompt。
 - 完成任务零请求续跑、部分失败恢复和整轮 evolve 恢复。
 
 提交代码前至少应满足：测试全部通过、Shell 语法通过、`git diff --check` 无空白错误、暂存区不包含图片/密钥/产物、README 命令与实际 CLI 一致。
@@ -622,9 +681,9 @@ bash scripts/run.sh --dry-run --mode evolve --images images --out check_only --a
 
 同一目录已经存在，或者输入图片、Prompt、模型、量表等发生变化。不要覆盖或混用，换一个新的 `--out`。若只是中断恢复，保持原参数并使用相同命令。
 
-### `API credential is not configured`
+### `hm_aigc` 配置或依赖错误
 
-检查 `api_key_env` 对应环境变量是否在 Slurm 作业中可见，或私有密钥文件是否存在。不要把密钥直接加入 `settings.json`、命令行、日志或 Git。
+`sub_account_name` 为空时填写账号名；提示 `hmwrangler is not installed` 时把提供该模块的环境装入当前 Conda 环境，或配置 `PYTHONPATH`。`openai_compatible` 模式出现 `API credential is not configured` 时，检查 `api_key_env` 或私有密钥文件。不要把密钥写入配置、命令行、日志或 Git。
 
 ### `non-retryable API status`
 
@@ -669,7 +728,8 @@ V7 将旧 `Core/Detail` 标签替换为 `summary_required` 与 `interp_score`，
 ### 15.3 推荐维护方式
 
 - 标注规则变化：修改 `configs/`，重新做一个小批候选验证，再冻结新运行。
-- API 服务变化：只改 `api_client.py` 和 `settings.json`，补模拟 HTTP 测试。
+- API 服务变化：只改 `api_client.py` 和 `settings.json`，补模拟平台响应测试。
+- 图片目录调整：保留原图不动；修改 `--images` 后使用新输出目录，`sample_id` 会保留相对路径。
 - Schema 变化：同步修改 `schema.py`、Prompt、测试、README，并提升 Prompt 包版本。
 - 断点格式变化：提升 `RUN_VERSION`，禁止跨格式恢复。
 - 正式结果发布：保留冻结包、manifest、summary 和代码 commit，确保能够追溯实际生产配置。

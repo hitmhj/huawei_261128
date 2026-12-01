@@ -2,27 +2,35 @@
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import random
 import time
 
-from .checkpoints import RunStore, append_jsonl, write_json, write_jsonl
+from .checkpoints import (RunStore, append_jsonl, common_image_root, relative_sample_id,
+                            write_json, write_jsonl)
 from .model import Model, Rejected, VISION_STAGES
 from .prompts import ADVICE
 from .schema import (Invalid, MEDIA, SCORING, STAGES, keys, require, rows, sample_id,
                      string, validate_links, validate_row)
+from .viewer import build_viewer, make_context
 
 
 def discover(directory: Path):
-    """Never recurse; nested data should not be silently excluded."""
+    """Find images at any depth without following symlinked files or folders."""
+    require(directory.is_dir() and not directory.is_symlink(), "image",
+            "image root must be a real directory, not a symlink")
     images = []
-    for path in sorted(directory.iterdir()):
-        if path.is_symlink() or path.is_dir():
-            raise Invalid("image", "the image directory must be flat and free of symlinks")
-        if path.is_file() and path.suffix.lower() in MEDIA:
-            sample_id(path.name)
+    for current, dirs, files in os.walk(directory, topdown=True, followlinks=False):
+        base = Path(current)
+        dirs[:] = sorted(name for name in dirs if not (base / name).is_symlink())
+        for name in sorted(files):
+            path = base / name
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() not in MEDIA:
+                continue
+            sample_id(relative_sample_id(path, directory))
             images.append(path)
-    require(bool(images), "image", "no supported images found")
+    require(bool(images), "image", "no supported images found recursively")
     return images
 
 
@@ -38,13 +46,14 @@ def no_sample_id(row):
 @dataclass
 class Sample:
     image: Path
+    sample_id: str | None = None
     records: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
     macro_diagnostics: list = field(default_factory=list)
 
     @property
     def sid(self):
-        return self.image.name
+        return self.sample_id or self.image.name
 
     def data(self, stage):
         return [no_sample_id(row) for row in self.records[stage]]
@@ -388,19 +397,23 @@ def ordered(pool, function, items, limit):
             future.cancel()
 
 
-def run(images, output, pipeline, workers, *, config, progress=print, reuse=None, resume=False):
+def run(images, output, pipeline, workers, *, config, image_root=None, progress=print, reuse=None, resume=False):
     """Run each stage in parallel and restart from validated per-sample checkpoints."""
     reuse = {} if reuse is None else reuse
-    store = RunStore(output, images, config, resume=resume)
+    image_root = common_image_root(images) if image_root is None else Path(image_root).resolve()
+    store = RunStore(output, images, config, image_root=image_root, resume=resume)
+    context = make_context(pipeline.prompts, config.get("api", {}))
+    write_json(output / "run_context.json", context)
     samples = []
     for path in images:
-        if path.name in reuse:
-            previous = reuse[path.name]
+        sid = relative_sample_id(path, image_root)
+        if sid in reuse:
+            previous = reuse[sid]
             require(previous.image == path and set(previous.records) == set(STAGES),
                     "reuse", "reused rows must be a complete sample from the same image")
-            samples.append(Sample(path, records=previous.records.copy()))
+            samples.append(Sample(path, sample_id=sid, records=previous.records.copy()))
         else:
-            samples.append(Sample(path))
+            samples.append(Sample(path, sample_id=sid))
     require(reuse.keys() <= {s.sid for s in samples}, "reuse", "reused sample is not in this run")
     counts = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -439,4 +452,5 @@ def run(images, output, pipeline, workers, *, config, progress=print, reuse=None
                                              if e["status"] in {"failed", "blocked"}))
     write_json(output / "summary.json", {"selected": len(samples), "stages": counts,
                                          "completed": counts[STAGES[-1]]["accepted"]})
+    build_viewer(output, image_root=image_root, context=context)
     return samples

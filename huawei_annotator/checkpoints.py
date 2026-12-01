@@ -2,13 +2,13 @@
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 
 from .config import canonical_json
-from .schema import STAGES, Invalid, keys, parse_json, require, validate_row
+from .schema import STAGES, Invalid, keys, parse_json, require, sample_id, validate_row
 
-RUN_VERSION = 1
+RUN_VERSION = 2
 TERMINAL_FAILURES = {"refusal", "image", "request"}
 
 
@@ -20,6 +20,22 @@ def image_stamp(path):
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode), "image", "sample image is no longer a regular file")
     return [meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns]
+
+
+def common_image_root(images):
+    require(bool(images), "image", "no supported images found")
+    return Path(os.path.commonpath([str(path.parent.resolve()) for path in images]))
+
+
+def relative_sample_id(path, root):
+    path, root = Path(path).resolve(), Path(root).resolve()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        raise Invalid("ids", "image path is outside the image root") from None
+    sid = PurePosixPath(*relative.parts).as_posix()
+    sample_id(sid)
+    return sid
 
 
 def stable_config(config):
@@ -63,13 +79,15 @@ def _atomic_text(path, text):
 
 
 class RunStore:
-    def __init__(self, output, images, config, *, resume):
+    def __init__(self, output, images, config, *, image_root=None, resume):
         self.output = output
         self.resume = resume
+        self.image_root = common_image_root(images) if image_root is None else Path(image_root).resolve()
         require(not output.is_symlink(), "path", "symlinked run directories are not accepted")
-        self.stamps = {path.name: image_stamp(path) for path in images}
+        pairs = sorted((relative_sample_id(path, self.image_root), image_stamp(path)) for path in images)
+        self.stamps = dict(pairs)
         expected = {"run_version": RUN_VERSION, "config": stable_config(config),
-                    "sample_ids": [path.name for path in images], "image_stamps": self.stamps}
+                    "sample_ids": sorted(self.stamps), "image_stamps": self.stamps}
         if output.exists():
             require(resume, "path", "run directory exists; use resume or choose a new output directory")
             require(output.is_dir(), "path", "run output must be a directory")
@@ -85,7 +103,7 @@ class RunStore:
         append_jsonl(output / "macro_diagnostics.jsonl", (), mode=0o600)
 
     def _path(self, stage, sid):
-        return self.output / "checkpoints" / stage / f"{sid}.json"
+        return self.output / "checkpoints" / stage / f"{fingerprint(sid)}.json"
 
     def _context(self, stage, sample, config):
         index = STAGES.index(stage)

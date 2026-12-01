@@ -7,7 +7,7 @@ import random
 import stat
 
 from .bundle import apply_lessons, collect_lessons, freeze
-from .checkpoints import RunStore
+from .checkpoints import RunStore, common_image_root, relative_sample_id
 from .model import RequestBudget
 from .pipeline import Pipeline, run, write_json
 from .schema import STAGES, require
@@ -52,17 +52,18 @@ def exhausted(samples):
     return any(e["code"] == "budget" for sample in samples for e in sample.events)
 
 
-def evolve(images, output, backend, settings, *, config, previous=None, progress=print, resume=False):
+def evolve(images, output, backend, settings, *, config, image_root=None, previous=None, progress=print, resume=False):
     images = sorted(images)
+    image_root = common_image_root(images) if image_root is None else image_root
     batch_size = settings.batch_size
     require(len(images) >= 2 * batch_size, "evolution", "need at least two complete mini-batches")
-    RunStore(output, images, config, resume=resume)
+    RunStore(output, images, config, image_root=image_root, resume=resume)
     evolution_budget = RequestBudget(backend, settings.evolution_requests)
     production_budget = RequestBudget(backend, settings.production_requests)
     report = {"status": "interrupted", "stop_reason": None, "rounds": [], "production": None}
     try:
         return run_cycle(images, output, settings, config, previous, progress,
-                         evolution_budget, production_budget, report, resume)
+                         evolution_budget, production_budget, report, resume, image_root)
     finally:
         report["requests"] = {
             "evolution": {"limit": evolution_budget.limit, "used": evolution_budget.used},
@@ -71,23 +72,23 @@ def evolve(images, output, backend, settings, *, config, previous=None, progress
         write_json(output / "evolution.json", report)
 
 
-def run_cycle(images, output, settings, config, previous, progress, evolution_budget, production_budget, report, resume):
+def run_cycle(images, output, settings, config, previous, progress, evolution_budget, production_budget, report, resume, image_root):
     lessons = collect_lessons((), previous)
     pool = []
     active = None
     frozen = None
     stop = "sample_exhausted"
     for number, batch in enumerate(sample_batches(images, settings.batch_size, settings.max_rounds, settings.seed), 1):
-        before = {path.name: stamp(path) for path in batch}
+        before = {relative_sample_id(path, image_root): stamp(path) for path in batch}
         round_dir = output / f"round_{number:02d}"
         digest = bundle_digest(active) if active is not None else None
         prompts, examples = (active["prompts"], active["examples"]) if active else (apply_lessons(lessons), {})
         progress(f"Evolution round {number}: processing {len(batch)} images")
         first_count = evolution_budget.used
         samples = run(batch, round_dir, Pipeline(evolution_budget, prompts, examples, retries=settings.retries),
-                      settings.workers, config={**config, "phase": "evolution", "round": number,
+                      settings.workers, image_root=image_root, config={**config, "phase": "evolution", "round": number,
                                                 "input_bundle_sha256": digest}, progress=progress, resume=resume)
-        require(all(stamp(path) == before[path.name] for path in batch), "image",
+        require(all(stamp(path) == before[relative_sample_id(path, image_root)] for path in batch), "image",
                 "a sampled image changed during annotation; no production bundle was promoted")
         if active is not None:
             write_json(round_dir / "input_prompt_bundle.json", active)
@@ -97,7 +98,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
         pass_rate = len(accepted) / len(batch)
         hit_budget = exhausted(samples)
         reached = active is not None and not hit_budget and pass_rate >= settings.min_pass_rate
-        summary = {"round": number, "sample_ids": [path.name for path in batch], "input_bundle_sha256": digest,
+        summary = {"round": number, "sample_ids": sorted(before), "input_bundle_sha256": digest,
                    "completed": len(accepted), "selected": len(batch), "pass_rate": pass_rate,
                    "requests": evolution_budget.used - first_count, "qualified": reached,
                    "events": dict(Counter(e["status"] for sample in samples for e in sample.events))}
@@ -132,7 +133,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
     progress(f"Frozen candidate from round {number}; producing {len(images)} images ({len(reuse)} reused)")
     samples = run(images, output / "production",
                   Pipeline(production_budget, frozen["prompts"], frozen["examples"], retries=settings.retries),
-                  settings.workers, config={**config, "phase": "production", "prompt_bundle_sha256": digest,
+                  settings.workers, image_root=image_root, config={**config, "phase": "production", "prompt_bundle_sha256": digest,
                                             "reused_round": number, "reused_sample_ids": sorted(reuse)},
                   progress=progress, reuse=reuse, resume=resume)
     write_json(output / "production" / "lessons.json", collect_lessons(samples, lessons))

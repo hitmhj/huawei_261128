@@ -78,8 +78,9 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(seed_sample(images, 2, 13), seed_sample(reversed(images), 2, 13))
         nest = self.root / "nested"
         (nest / "subdir").mkdir(parents=True)
-        with self.assertRaisesRegex(Invalid, "must be flat"):
-            discover(nest)
+        (nest / "subdir" / "nested.png").write_bytes(b"offline fixture")
+        found = discover(nest)
+        self.assertEqual([path.relative_to(nest).as_posix() for path in found], ["subdir/nested.png"])
 
     def test_seed_and_production_with_repair_and_failed_samples(self):
         model = FakeModel()
@@ -114,6 +115,29 @@ class OfflinePipelineTests(unittest.TestCase):
         current.apply("metadata", Sample(self.images / "good.png"))
         self.assertNotIn("few_shot", current_model.payloads[0][2])
 
+    def test_nested_image_run_preserves_relative_path_and_writes_viewer(self):
+        image_root = self.root / "nested_run_images"
+        image = image_root / "scene" / "nested.png"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"offline fixture")
+        target = self.root / "nested_run_output"
+        samples = run([image], target, Pipeline(FakeModel(), PROMPTS, {}, retries=1),
+                      workers=1, config={}, image_root=image_root,
+                      progress=lambda _: None)
+        self.assertEqual(samples[0].sid, "scene/nested.png")
+        manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["sample_ids"], ["scene/nested.png"])
+        rows = [json.loads(line) for line in (target / "metadata.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[0]["sample_id"], "scene/nested.png")
+        self.assertTrue((target / "viewer.html").is_file())
+        self.assertIn("scene/nested.png", (target / "viewer.html").read_text(encoding="utf-8"))
+        reuse_model = FakeModel()
+        reused = run([image], self.root / "nested_run_reuse",
+                     Pipeline(reuse_model, PROMPTS, {}, retries=1), workers=1,
+                     config={}, image_root=image_root, progress=lambda _: None,
+                     reuse={samples[0].sid: samples[0]})
+        self.assertEqual(reuse_model.calls, {})
+        self.assertEqual(reused[0].sid, "scene/nested.png")
     def test_coverage_failure_blocks_additional_info(self):
         class NeverPass(FakeModel):
             def complete(self, stage, system, payload, image):

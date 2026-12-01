@@ -16,5 +16,7 @@ class DeepSeek(APIClient):
     def __init__(self, *, model, judge_model, max_tokens):
         settings = deepcopy(load_control("settings")["api"])
         settings.update(provider="openai_compatible", base_url=BASE_URL,
-                        model=model, judge_model=judge_model, max_tokens=max_tokens)
+                        model=model, judge_model=judge_model, max_tokens=max_tokens,
+                        response_format={"type": "json_object"},
+                        extra_body={"thinking": {"type": "disabled"}})
         super().__init__(settings)

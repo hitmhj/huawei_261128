@@ -1,9 +1,8 @@
-"""The only provider-specific API transport used by the annotation pipeline.
+"""Unified model transport for hm_aigc and OpenAI-compatible services.
 
-The pipeline depends on APIClient.complete(). To support another provider, keep
-that interface and adapt _request() plus _response_text() to its API contract.
+The pipeline only depends on APIClient.complete(). Provider-specific request
+shape and transport stay in this module.
 """
-import json
 import os
 from pathlib import Path
 import stat
@@ -13,6 +12,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .config import PROJECT, canonical_json
 from .model import Fatal, JUDGE_STAGES, Rejected, VISION_STAGES, encode_image
 from .schema import Invalid, parse_json
+
+PROVIDERS = {"openai_compatible", "hm_aigc"}
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -47,33 +48,46 @@ def read_credential(settings, project=PROJECT):
 
 class APIClient:
     def __init__(self, settings, *, project=PROJECT):
-        if settings.get("provider") != "openai_compatible":
-            raise Fatal("unsupported API provider; adapt APIClient._request() for this service")
+        self.provider = settings.get("provider")
+        if self.provider not in PROVIDERS:
+            raise Fatal(f"unsupported API provider: {self.provider}")
         self.settings = settings
-        self.key = read_credential(settings, project)
-        self.url = settings["base_url"].rstrip("/") + settings["endpoint"]
-        self.opener = build_opener(_NoRedirect())
+        self.key = None
+        self.opener = None
+        self.url = None
+        self._aigc = None
+        if self.provider == "openai_compatible":
+            self.key = read_credential(settings, project)
+            self.url = settings["base_url"].rstrip("/") + settings["endpoint"]
+            self.opener = build_opener(_NoRedirect())
 
     def close(self):
-        self.opener.close()
+        if self.opener is not None:
+            self.opener.close()
 
     def complete(self, stage, system, payload, image):
-        content = canonical_json(payload)
+        text = canonical_json(payload)
+        image_item = None
         if stage in VISION_STAGES:
             media, data = encode_image(image, self.settings["max_image_bytes"])
-            content = [
-                {"type": "image_url", "image_url": {
-                    "url": f"data:{media};base64,{data}", "detail": self.settings["image_detail"]}},
-                {"type": "text", "text": content},
-            ]
+            image_item = {"type": "image_url", "image_url": {
+                "url": f"data:{media};base64,{data}", "detail": self.settings["image_detail"]}}
         model = self.settings["judge_model"] if stage in JUDGE_STAGES else self.settings["model"]
-        request = {
-            "model": model,
-            "max_tokens": self.settings["max_tokens"],
-            "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": content}],
-            **self.settings.get("extra_body", {}),
-        }
+        if self.provider == "hm_aigc":
+            content = [{"type": "text", "text": system + "\n\n" + text}]
+            if image_item is not None:
+                content.append(image_item)
+            messages = [{"role": "user", "content": content}]
+        else:
+            content = text
+            if image_item is not None:
+                content = [image_item, {"type": "text", "text": text}]
+            messages = [{"role": "system", "content": system},
+                        {"role": "user", "content": content}]
+        request = {"model": model, "messages": messages,
+                   **self.settings.get("extra_body", {})}
+        if self.settings.get("max_tokens") is not None:
+            request["max_tokens"] = self.settings["max_tokens"]
         if self.settings.get("response_format") is not None:
             request["response_format"] = self.settings["response_format"]
         try:
@@ -90,7 +104,11 @@ class APIClient:
             raise Invalid("connection", "API connection failed or timed out") from None
 
     def _request(self, body):
-        """Send one request. This is the only provider transport to customize."""
+        if self.provider == "hm_aigc":
+            return self._request_hm_aigc(body)
+        return self._request_openai(body)
+
+    def _request_openai(self, body):
         headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
                    **self.settings.get("headers", {})}
         request = Request(self.url, data=canonical_json(body).encode("utf-8"), headers=headers, method="POST")
@@ -101,9 +119,38 @@ class APIClient:
             raise Invalid("response", "API response must be a JSON object")
         return value
 
+    def _request_hm_aigc(self, body):
+        account = self.settings.get("sub_account_name", "").strip()
+        if not account:
+            raise Fatal("api.sub_account_name must be configured for hm_aigc")
+        if self._aigc is None:
+            try:
+                import hmwrangler_init  # noqa: F401
+                from hmwrangler import hm_aigc
+            except ImportError:
+                raise Fatal("hmwrangler is not installed in the active Python environment") from None
+            self._aigc = hm_aigc
+        try:
+            response = self._aigc.aigc_managed(
+                model_agent=self.settings["model_agent"],
+                req_data=body,
+                sub_account_name=account,
+                model=body["model"],
+                timeout=self.settings["timeout_seconds"],
+            )
+        except Exception as exc:
+            name = type(exc).__name__.lower()
+            if "timeout" in name or "connection" in name or "rate" in name:
+                raise Invalid("transient_api", f"hm_aigc request failed: {type(exc).__name__}") from None
+            raise Fatal(f"hm_aigc request failed: {type(exc).__name__}") from None
+        if isinstance(response, str):
+            response = parse_json(response)
+        if not isinstance(response, dict):
+            raise Invalid("response", "hm_aigc response must be a JSON object")
+        return response
+
     @staticmethod
     def _response_text(response):
-        """Extract text and map terminal provider states without exposing secrets."""
         if response.get("error"):
             raise Invalid("response", "API returned an error object")
         choices = response.get("choices")

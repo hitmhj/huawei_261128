@@ -16,6 +16,7 @@ Usage:
   bash scripts/run.sh [--mode evolve|seed|produce] [--images DIR] [--out NAME]
                       [--config configs/settings.json] [--allow-api] [other CLI options]
   bash scripts/run.sh --mode validate --out output/RUN_NAME
+  bash scripts/run.sh --mode viewer --out output/RUN_NAME
   bash scripts/run.sh --dry-run [options]   # print, but do not submit/run
 
 Without --mode, evolve is used. Annotation options are forwarded to the Python CLI.
@@ -32,7 +33,7 @@ while (($#)); do
     *) EXTRA+=("$1"); shift ;;
   esac
 done
-case "$MODE" in evolve|seed|produce|validate) ;; *) printf 'Invalid mode: %s\n' "$MODE" >&2; exit 2 ;; esac
+case "$MODE" in evolve|seed|produce|validate|viewer) ;; *) printf 'Invalid mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 PYTHON=/home/huijma/miniconda3/envs/DL/bin/python
 mapfile -t CONTROL < <(python3 - "$CONFIG" <<'PY'
 import json, sys
@@ -47,9 +48,10 @@ print(s["time"])
 PY
 )
 PYTHON=${CONTROL[0]}/bin/python
-if [[ $MODE == validate ]]; then
-  [[ -n $OUT ]] || { printf '%s\n' 'validate requires --out output/RUN_NAME' >&2; exit 2; }
-  CMD=("$PYTHON" -B -m huawei_annotator --config "$CONFIG" validate --run "$OUT")
+if [[ $MODE == validate || $MODE == viewer ]]; then
+  [[ -n $OUT ]] || { printf '%s\n' "$MODE requires --out output/RUN_NAME" >&2; exit 2; }
+  CMD=("$PYTHON" -B -m huawei_annotator --config "$CONFIG" "$MODE" --run "$OUT")
+  [[ $MODE != viewer || -z $IMAGES ]] || CMD+=(--images "$IMAGES")
 elif [[ -n ${SLURM_JOB_ID:-} ]]; then
   CMD=("$PYTHON" -B -m huawei_annotator --config "$CONFIG" "$MODE")
   [[ -z $IMAGES ]] || CMD+=(--images "$IMAGES")
