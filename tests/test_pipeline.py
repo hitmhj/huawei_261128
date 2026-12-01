@@ -1,4 +1,5 @@
 import json
+import os
 from collections import Counter
 from pathlib import Path
 import tempfile
@@ -286,7 +287,8 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertNotIn("圆形9是出口编号", str(bundle))
         self.assertNotIn("号码作用无证据", str(lesson))
         log = target / "macro_diagnostics.jsonl"
-        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
         entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0], {"sample_id": "good.png", "macro_id": "M2", "review": 1,
