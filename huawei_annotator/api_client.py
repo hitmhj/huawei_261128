@@ -29,7 +29,8 @@ def read_credential(settings, project=PROJECT):
             directory = path.parent.lstat()
             if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o077 or directory.st_uid != os.getuid():
                 raise Fatal("credential directory must be private and owned by the job user")
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
             with os.fdopen(fd, "rb") as stream:
                 meta = os.fstat(stream.fileno())
                 if not stat.S_ISREG(meta.st_mode) or meta.st_mode & 0o077 or meta.st_uid != os.getuid():

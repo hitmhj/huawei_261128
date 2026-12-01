@@ -54,7 +54,8 @@ def write_json(path, value):
 
 def append_jsonl(path, records, *, mode=0o640):
     text = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, mode)
     with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as stream:
         if text:
             stream.write(text)
