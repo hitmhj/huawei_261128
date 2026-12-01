@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from huawei_annotator.__main__ import validate_output
+from huawei_annotator.__main__ import PROJECT, validate_output
 from huawei_annotator.bundle import apply_lessons, collect_lessons, freeze, load_bundle, load_lessons
 from huawei_annotator.model import Rejected
 from huawei_annotator.pipeline import Pipeline, Sample, discover, parse_review, parse_transcription_review, run, seed_sample, write_json
@@ -46,13 +46,13 @@ class FakeModel:
         if stage == "propositions":
             if mid == "M1" and n == 1:
                 return {"propositions": [{"src": "Open at 9.", "tgt": "9 点开放。",
-                                          "tags": ["Detail", "Core"]}]}
+                                          "summary_required": True, "interp_score": 4, "tags": ["Core"]}]}
             if "coverage_feedback" in payload:
                 assert data["related_blocks"][0]["macro_id"] == "M2"
                 return {"propositions": [{"src": "Open at 9 except Sunday.", "tgt": "除星期日外，9 点开放。",
-                                          "tags": ["Core", "Strict_Num", "Strict_Neg_Logic"]}]}
+                                          "summary_required": True, "interp_score": 4, "tags": ["Strict_Num", "Strict_Neg_Logic"]}]}
             b = data["macro_block"]
-            return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "tags": ["Core"]}]}
+            return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "summary_required": True, "interp_score": 4, "tags": []}]}
         if stage == "coverage":
             if "星期日" not in data["propositions"][0]["tgt"]:
                 return {"reviewed_macro_ids": ["M1", "M2"], "issues": [{"macro_id": "M1", "related_macro_ids": ["M2"], "kind": "coverage", "reason": "遗漏例外"}]}
@@ -137,7 +137,7 @@ class OfflinePipelineTests(unittest.TestCase):
                 if stage == "propositions" and data["macro_block"]["macro_id"] == "M1":
                     value = "标牌上的数字 7" if "coverage_feedback" in payload else "7 是 2 号线"
                     self.calls[(stage, "M1")] += 1
-                    return {"propositions": [{"src": "7", "tgt": value, "tags": ["Core", "Strict_Num"]}]}
+                    return {"propositions": [{"src": "7", "tgt": value, "summary_required": True, "interp_score": 4, "tags": ["Strict_Num"]}]}
                 if stage == "coverage":
                     assert image is not None and image.name == "good.png"
                     issues = []
@@ -160,7 +160,7 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(lessons["error_counts"]["propositions"]["unsupported"], 1)
         self.assertIn("证据不足则中性转录", apply_lessons(lessons)["propositions"])
         bundle = freeze(samples, 1, lessons=lessons)
-        self.assertEqual(bundle["version"], 6)
+        self.assertEqual(bundle["version"], 7)
         self.assertNotIn("2 号线", str(bundle["examples"]))
         old = target / "old.json"
         write_json(old, {**bundle, "version": 1})
@@ -204,11 +204,12 @@ class OfflinePipelineTests(unittest.TestCase):
             def close(self):
                 pass
 
-        output = self.root / "no_pass"
-        argv = ["seed", "--provider", "deepseek", "--images", str(self.images),
-                "--out", str(output), "--lessons", str(previous), "--allow-api", "--workers", "1"]
+        output = PROJECT / "output" / "tests" / self.root.name / "no_pass"
+        argv = ["seed", "--images", str(self.images),
+                "--out", str(output), "--lessons", str(previous), "--allow-api", "--workers", "1",
+                "--sample-size", "12"]
         with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
-            "huawei_annotator.__main__.DeepSeek", return_value=RejectAll(),
+            "huawei_annotator.__main__.APIClient", return_value=RejectAll(),
         ) as constructor, patch("sys.stderr"), patch("builtins.print"):
             self.assertEqual(main(argv), 1)
         model = constructor.return_value
@@ -431,7 +432,7 @@ class OfflinePipelineTests(unittest.TestCase):
                 if stage == "propositions":
                     block = data["macro_block"]
                     assert block["src"] in {"바람 세기", "온도"}
-                    return {"propositions": [{"src": block["src"], "tgt": block["tgt"], "tags": ["Core"]}]}
+                    return {"propositions": [{"src": block["src"], "tgt": block["tgt"], "summary_required": True, "interp_score": 4, "tags": []}]}
                 if stage == "coverage":
                     return {"reviewed_macro_ids": ["M1", "M2"], "issues": []}
                 if stage == "additional_info":
@@ -488,3 +489,39 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(parse_transcription_review({"readings": [new]}, targets, {"M1": {"src": ""}})["M1"]["status"], "different")
         with self.assertRaisesRegex(Invalid, "fields"):
             parse_transcription_review({"readings": [{**row, "status": "different"}]}, targets, block)
+    def test_completed_run_resumes_without_new_model_calls(self):
+        target = self.root / "resume_complete"
+        first = FakeModel()
+        run([self.images / "good.png"], target, Pipeline(first, PROMPTS, {}, retries=1),
+            workers=2, config={}, progress=lambda _: None)
+        second = FakeModel()
+        samples = run([self.images / "good.png"], target, Pipeline(second, PROMPTS, {}, retries=1),
+                      workers=2, config={}, progress=lambda _: None, resume=True)
+        self.assertEqual(second.calls, {})
+        self.assertEqual(validate_output(target), dict(zip(STAGES, [1, 2, 2, 1])))
+        prop = json.loads((target / "propositions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertIs(type(prop["summary_required"]), bool)
+        self.assertIn(prop["interp_score"], range(1, 6))
+        with self.assertRaisesRegex(Invalid, "configuration changed"):
+            run([self.images / "good.png"], target, Pipeline(second, PROMPTS, {}, retries=1),
+                workers=1, config={"changed": True}, progress=lambda _: None, resume=True)
+
+    def test_partial_run_repairs_failed_stage_without_repeating_metadata(self):
+        class StopAtMacros(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "metadata":
+                    return META
+                if stage == "macro_blocks":
+                    raise Invalid("transient_api", "offline interruption")
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "resume_partial"
+        run([self.images / "good.png"], target, Pipeline(StopAtMacros(), PROMPTS, {}, retries=0),
+            workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(validate_output(target), dict(zip(STAGES, [1, 0, 0, 0])))
+        model = FakeModel()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None, resume=True)
+        self.assertNotIn(("metadata", "good.png", None), model.calls)
+        self.assertEqual(model.calls[("macro_blocks", "good.png", None)], 1)
+        self.assertEqual(validate_output(target), dict(zip(STAGES, [1, 2, 2, 1])))

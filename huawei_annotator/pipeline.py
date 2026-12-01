@@ -2,15 +2,14 @@
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-import json
-import os
 from pathlib import Path
 import random
 import time
 
+from .checkpoints import RunStore, append_jsonl, write_json, write_jsonl
 from .model import Model, Rejected, VISION_STAGES
 from .prompts import ADVICE
-from .schema import (Invalid, MEDIA, STAGES, keys, require, rows, sample_id,
+from .schema import (Invalid, MEDIA, SCORING, STAGES, keys, require, rows, sample_id,
                      string, validate_links, validate_row)
 
 
@@ -155,6 +154,8 @@ class Pipeline:
 
     def ask(self, s, stage, data, parse, *, repair=None):
         payload = {"input": data}
+        if stage == "propositions":
+            payload["scoring_rubric"] = SCORING
         examples = [no_sample_id(e) for e in self.examples.get(stage, ()) if e["sample_id"] != s.sid]
         if examples:
             payload["few_shot"] = examples
@@ -305,7 +306,7 @@ class Pipeline:
         def parse(value):
             result = rows(value, "propositions", nonempty=True)
             for i, item in enumerate(result, 1):
-                keys(item, {"src", "tgt", "tags"})
+                keys(item, {"src", "tgt", "summary_required", "interp_score", "tags"})
                 validate_row("propositions", {"sample_id": s.sid, "macro_id": mid,
                                                "pros_id": f"P{i}", **item})
             return result
@@ -372,18 +373,6 @@ class Pipeline:
         return s
 
 
-def write_jsonl(path, records):
-    with path.open("x", encoding="utf-8", newline="\n") as stream:
-        for row in records:
-            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-
-
-def write_json(path, value):
-    with path.open("x", encoding="utf-8", newline="\n") as stream:
-        json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
-        stream.write("\n")
-
-
 def ordered(pool, function, items, limit):
     """Submit a bounded window, but publish in input order."""
     pending = deque()
@@ -399,9 +388,10 @@ def ordered(pool, function, items, limit):
             future.cancel()
 
 
-def run(images, output, pipeline, workers, *, config, progress=print, reuse=None):
-    """Publish each stage after completion, optionally seeding it with accepted same-version rows."""
+def run(images, output, pipeline, workers, *, config, progress=print, reuse=None, resume=False):
+    """Run each stage in parallel and restart from validated per-sample checkpoints."""
     reuse = {} if reuse is None else reuse
+    store = RunStore(output, images, config, resume=resume)
     samples = []
     for path in images:
         if path.name in reuse:
@@ -412,33 +402,32 @@ def run(images, output, pipeline, workers, *, config, progress=print, reuse=None
         else:
             samples.append(Sample(path))
     require(reuse.keys() <= {s.sid for s in samples}, "reuse", "reused sample is not in this run")
-    output.mkdir(mode=0o750)
-    write_json(output / "manifest.json", {"config": config, "sample_ids": [s.sid for s in samples]})
     counts = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool, (output / "events.jsonl").open(
-        "x", encoding="utf-8", newline="\n",
-    ) as events, open(
-        output / "macro_diagnostics.jsonl", "x", encoding="utf-8", newline=chr(10),
-        opener=lambda path, flags: os.open(path, flags, 0o600),
-    ) as diagnostics:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for stage in STAGES:
             progress(f"{stage}: starting ({len(samples)} selected samples)")
             stage_events = []
 
             def apply(s):
-                n = len(s.events)
-                return (s if s.sid in reuse else pipeline.apply(stage, s)), n
+                event_start, diagnostic_start = len(s.events), len(s.macro_diagnostics)
+                if s.sid in reuse:
+                    store.save(stage, s, config, [], [])
+                    return s, event_start
+                if store.restore(stage, s, config):
+                    return s, event_start
+                try:
+                    result = pipeline.apply(stage, s)
+                finally:
+                    store.save(stage, s, config, s.events[event_start:],
+                               s.macro_diagnostics[diagnostic_start:])
+                return result, event_start
 
             for s, start in ordered(pool, apply, samples, 2 * workers):
-                for event in s.events[start:]:
-                    events.write(json.dumps(event, ensure_ascii=False) + "\n")
-                    stage_events.append(event)
+                append_jsonl(output / "events.jsonl", s.events[start:])
+                stage_events.extend(s.events[start:])
                 if s.macro_diagnostics:
-                    for entry in s.macro_diagnostics:
-                        diagnostics.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + chr(10))
-                    diagnostics.flush()
+                    append_jsonl(output / "macro_diagnostics.jsonl", s.macro_diagnostics, mode=0o600)
                     s.macro_diagnostics.clear()
-            events.flush()
             write_jsonl(output / f"{stage}.jsonl", (row for s in samples for row in s.records.get(stage, ())))
             stats = Counter(e["status"] for e in stage_events)
             counts[stage] = {"accepted": sum(stage in s.records for s in samples),

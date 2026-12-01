@@ -1,94 +1,675 @@
-# huawei_261128：多语种图片到中文的标注数据管线
+# Huawei Multimodal Annotation Pipeline
 
-在 SCIR HPC 上运行。`seed` 抽样、经过与生产相同的质检、固化 Prompt；`produce` 使用固化的 Prompt 和 Few-shot 全量标注；`validate` 不联网，只检查四个 JSONL 的结构、唯一性及引用。
+多语种图片到中文的四阶段自动标注管线，运行于 SCIR HPC + Slurm。项目提供元数据标注、粗块双语底稿、原子命题与评分、额外信息、模型质检、Prompt 小批迭代、Few-shot 固化、并发处理和断点续跑。
 
-## 数据与输出
+- GitHub：`https://github.com/hitmhj/huawei_261128`
+- HPC 项目目录：`/home/huijma/projects/huawei_261128`
+- 统一启动入口：`scripts/run.sh`
+- 当前 Prompt 包版本：V7
+- 当前断点格式版本：V1
+- 真实模型任务：只能在经批准的 Slurm 作业中运行
 
-- 把获准用于标注的图片放在项目内 `images/`，或指定其他项目内平铺目录 `--images`。支持 PNG、JPEG、GIF、WebP；不按领域建子目录，不跟随符号链接。模型接收原图字节（单图上限 5 MB，不自动裁剪）。`sample_id` 是相对于图像目录的文件名（含后缀）；运行清单记录该目录，模型不会收到文件名或磁盘路径。
-- `metadata.jsonl`：`sample_id, lang, domain`。源语言可多选，目标恒为 `zh`。领域从 `schema.py` 的 6 大类、16 子类中单选。
-- `macro_blocks.jsonl`：`sample_id, macro_id, src, tgt, ps`。宏块按阅读顺序编号；纯视觉块以 `ps` 为证，允许 `src/tgt` 同为空字符串。 在发布前，独立模型逐块对照原图；只批量替换被指出的块，ID 和顺序不变。达到返工上限仍不通过时保留元数据，但不发布粗块或启动下游。
-- `propositions.jsonl`：`sample_id, macro_id, pros_id, src, tgt, tags`。按宏块生成，一行一条命题；每条只用一个 `Core`/`Detail` 和零个或多个去重红线标签。原图仅用于消歧，底稿才是溯源依据。独立质检结合底稿和同一原图，逐块检查核心内容遗漏、跨块约束及无依据解释。仅重做被指出的宏块，并复检整张图。
-- `additional_info.jsonl`：`sample_id, macro_id, pros_id, add_id, output`。全图或跨命题补充仍选一个宏块作锚，`pros_id` 可为 `null` 或空字符串，输出统一为 `null`。允许整个样本无补充。没有启用外部检索，模型补充不等于可核验的来源。
-- `M*`、`P*` 和 `A*` 分别在单个样本内唯一。每阶段先通过门禁，再落盘 JSONL 并传给后续任务。`manifest.json`、`events.jsonl`、`failures.jsonl` 和 `summary.json` 记录输入、返工、最终失败/阻塞及数量。
+本文既是用法教程，也是后续维护项目的交接说明。日常修改通常只涉及 `configs/`；修改代码前请先阅读“文件职责”和“处理流程”。
 
-## 在 HPC 上验证（不需要 API）
+## 目录
 
-从仓库根目录运行；使用 Python 3.10+，离线测试需已有 `anthropic` 和 `openai` SDK。
+1. [适用场景与能力边界](#1-适用场景与能力边界)
+2. [五分钟启动教程](#2-五分钟启动教程)
+3. [项目文件结构](#3-项目文件结构)
+4. [各文件用来做什么](#4-各文件用来做什么)
+5. [输入、输出与数据 Schema](#5-输入输出与数据-schema)
+6. [四阶段处理与质检流程](#6-四阶段处理与质检流程)
+7. [Prompt 如何迭代更新](#7-prompt-如何迭代更新)
+8. [配置参数说明](#8-配置参数说明)
+9. [多线程与断点续跑](#9-多线程与断点续跑)
+10. [统一 API 接入方式](#10-统一-api-接入方式)
+11. [常用命令与参数](#11-常用命令与参数)
+12. [输出目录详解](#12-输出目录详解)
+13. [离线测试与验收](#13-离线测试与验收)
+14. [常见问题排查](#14-常见问题排查)
+15. [安全、维护与版本迁移](#15-安全维护与版本迁移)
 
-```bash
-python -B -m unittest discover -s tests -v
-python -B -m huawei_annotator --help
-bash -n scripts/annotate.sbatch
-```
+## 1. 适用场景与能力边界
 
-端到端离线测试使用假模型，微型验证产物保存在项目内 `tests/.offline-*`，不接触真实数据。
+### 1.1 适用场景
 
-## 正式运行（请先审批）
+本项目适合把一批包含文字、表格、图表或专业图示的多语种图片，加工成可支持以下任务的数据：
 
-作业脚本默认激活 `$HOME/miniconda3/envs/DL`，不安装依赖；可用 `CONDA_ROOT` 指定 Conda 安装目录，用 `ANNOTATION_CONDA_ENV` 指定已有环境名称或路径。使用 `compute` 分区，1 节点 / 2 CPU / 4 GB / 2 小时，无 GPU。进度写入 `logs/`。提交前在仓库根目录创建 `logs/` 和平铺的 `images/`。确认计算节点可访问模型服务、SDK 已按集群约定从环境或授权配置读取凭据且图片获准外发；不要把密钥写入脚本或贴到终端日志。设置 `--allow-api` 表示同意将图像、标注上下文和文本示例发给服务并产生费用。默认标注和质检均用 Claude Opus 5.5（分开请求，可单独设置 `--judge-model`），默认启用 Anthropic 服务端回退（可用 `--no-fallback` 关闭）。最终拒绝的样本不会被管线不断重跑。
+- 图片文字识别与中译。
+- 图片摘要与关键要点抽取。
+- 面向图片理解的中文解读和问答。
+- 对数值、单位、实体、否定和逻辑错误进行重点评测。
+- 使用统一 Prompt 和量表进行可复现的批量标注。
 
-```bash
-mkdir -p images logs
-sbatch scripts/annotate.sbatch seed --sample-size 12 --seed 261128 --few-shot 3 --out outputs/seed_01 --allow-api
-```
+### 1.2 核心设计
 
-`seed` 从完整通过四阶段的样本中优先选取不同领域，写出 `prompt_bundle.json`：内含每个阶段的固定 Prompt、文本 Few-shot，以及从程序/模型质检失败类别归纳的纠错规则。示例不包含图片或发送源文件名，且同名样本不会用自己的标注作示例。若没有通过样本，不生成 Prompt 包。全量作业需等种子作业产出并检查 Prompt 包后再提交：
+- **分阶段传递**：元数据 → 粗块 → 原子命题 → 额外信息，前序输出是后序输入。
+- **硬性格式门禁**：不合法 JSON、错误字段、非法评分、重复 ID、断开的父子引用均不能发布。
+- **模型语义门禁**：独立检查粗块是否有图像证据、命题是否遗漏核心内容或加入无依据解释。
+- **受控 Prompt 迭代**：只累计程序认识的错误类别，不把模型自由文本直接写成永久指令。
+- **一次冻结、一致生产**：全量生产开始后不再改变 Prompt，避免同一批数据使用不同标准。
+- **可恢复执行**：样本的每个阶段都有独立检查点，任务中断后可以继续而不是从头生成。
 
-```bash
-sbatch scripts/annotate.sbatch produce --prompt-bundle outputs/seed_01/prompt_bundle.json --out outputs/full_01 --allow-api
-```
+### 1.3 不应误解为
 
-```bash
-python -B -m huawei_annotator validate --run outputs/full_01
-```
+- 模型门禁不等同于人工金标，不能证明 OCR、翻译和图外补充完全正确。
+- `min_pass_rate` 是通过自动流程的样本比例，不是人工准确率。
+- `additional_info` 由模型补充，不表示调用过检索，也不天然具有外部事实可靠性。
+- 评分量表中的三个评估方面用于形成一个 `interp_score`，不是三个独立输出分数。
+- 默认 API 实现是 OpenAI 兼容传输，真实服务上线前仍需要按实际接口说明验证。
 
-`--workers` 控制并发（默认 4）；`--max-retries` 默认 2，分别限制每次结构请求的额外尝试和整图覆盖返工轮数；`--max-tokens` 是单次请求的生成上限，不是作业费用上限。检查 `summary.json`：退出码 `0` 表示所有样本完成，`2` 表示输出有效但有样本被隔离，`1` 表示运行错误（例如没有可固化的种子或 API 配置异常）。采用证据门禁的 `produce` 仅接受 V6 Prompt 包；V1–V5 保留为历史产物。`validate` 验证已发表的四张表，不重判语义或代替完成率检查。已存在的运行目录不覆盖；重跑使用新目录，目前没有断点续跑。模型门禁验证的是**底稿到命题**，不能证明底稿 OCR/翻译正确或图外补充真实；正式使用前建议单独评估这两块误差。
+## 2. 五分钟启动教程
 
-## DeepSeek 视觉后端
-
-`seed` 和 `produce` 可加 `--provider deepseek`。默认标注和质检模型均为 `deepseek-flash`，调用固定的 `https://api.deepseek.com` 官方接口；不跟随重定向，不发送路径，不启用 Claude 回退。`DL` 中现有的 `openai` SDK 用于 OpenAI 兼容接口，无需安装。元数据、宏块、命题请求发送原图；粗块审查、粗块返工和命题覆盖质检也会发送同一张原图；审查和覆盖质检使用支持视觉的 `--judge-model`，返工使用标注模型。额外信息请求仍只发送标注文本。
-
-在 HPC 上用受保护的环境变量 `DEEPSEEK_API_KEY`，或在项目内用 `.secrets/deepseek_api_key`（目录 `0700`、密钥文件 `0600`、仅存一行密钥，由作业用户所有）。不要把密钥写进终端命令、作业参数、源码、Git 或日志。`--max-requests` 对整次运行的客户端请求实施硬上限，含重试，不是金额上限；未耗尽前仍需遵守 `--max-retries`。DeepSeek 后端关闭 SDK 重试和思考模式，保留程序门禁。
-
-单图试跑使用单独的平铺图片目录，并且仍需事前批准图片发送、费用及提交命令。例：
-
-```bash
-sbatch --time=00:20:00 --cpus-per-task=1 --mem=2G scripts/annotate.sbatch seed --provider deepseek --images pilot_inputs/deepseek_01 --sample-size 1 --few-shot 1 --workers 1 --max-retries 1 --max-requests 24 --max-tokens 4096 --out outputs/deepseek_pilot_01 --allow-api
-```
-
-## 跨轮质检经验回流
-
-1. 每轮成功走完阶段处理后，`seed` 和 `produce` 都保存 `lessons.json`。仅记录可映射到固定纠错规则的结构错误和语义错误类别/频次；不把模型自由生成的质检理由当作持久化指令。即使本轮没有可用种子，也保留经验和失败日志，但不生成 Prompt 包。
-2. 下一轮 `seed` 添加 `--lessons outputs/<上一轮>/lessons.json`。已有经验在本轮第一次请求前写入对应阶段 Prompt，文件摘要记入 `manifest.json`。包括旧版产生的 `lessons.json` 在内，新问题按类别累加；本轮只用新通过的样本建 Few-shot 并固化 V6 Prompt 包。每轮使用不同 `--out`，旧文件不覆盖。
-3. `produce` 使用已固化的 V6 包，出现的新问题也写进其 `lessons.json`，可再次用作 `seed --lessons` 输入。`lessons.json` 是累计计数；比较两轮实际表现时看各自的 `events.jsonl` 与 `summary.json`，不要把累计次数当本轮失败率。要验证改进是否泛化，需要在未用于生成 Few-shot 的图片上单独复核。
-
-## 一键模式：小批进化、达标冻结、全量标注
-
-日常使用 `evolve`。手工诊断仍可用 `seed`、`produce` 和 `validate`。`evolve` 在一个已批准的 Slurm 作业内完成两个阶段；不会自行提交其他作业。
+### 2.1 获取代码
 
 ```bash
-sbatch scripts/annotate.sbatch evolve --provider deepseek --images images --sample-size 2 --max-rounds 3 --seed 261128 --min-pass-rate 1.0 --few-shot 3 --workers 2 --max-retries 1 --max-requests 96 --production-max-requests 160 --max-tokens 4096 --out outputs/evolve_01 --allow-api
+cd /home/huijma/projects
+git clone https://github.com/hitmhj/huawei_261128.git
+cd /home/huijma/projects/huawei_261128
+git status --short
 ```
 
-- 需要至少两个完整小批。默认每轮 2 张、不放回、最多 3 轮，可用 `--seed` 复现抽样。首批建立候选；之后仅在新小批上检查当前候选。`--min-pass-rate` 是经过四阶段结构和模型质检后全部完成的样本比例（默认 `1.0`），不是整库准确率。候选未达标时才更新经验和 Few-shot；没有候选达标或进化请求预算不足时不进入全量。
-- `--max-requests` 和 `--production-max-requests` 分别限制进化和生产的客户端请求次数，含重试；两个额度互不借用，不代表实际账单金额。`--lessons` 可选，继承旧轮经验。真实图片发送和两项额度须事先审批。例中的上限只是演示，并非对任何规模数据的预算估算。
-- 达标时冻结当前小批**实际使用**的 V6 包，然后只跑一遍全量，不继续调整 Prompt。抽样图片属于最终数据集；最后一个达标小批中已经用冻结版通过且文件属性未改变的记录直接复用，之前的抽样图仍用冻结版重新生成。最终输出每张图片最多一组记录。
-- `round_01/` 等目录保留轮内四阶段、`round.json` 和 `lessons.json`；有候选的轮保留 `input_prompt_bundle.json`。根目录 `evolution.json` 记录轮次、通过率、请求量、冻结包摘要及停止原因。全量结果在 `production/`，其中的 `lessons.json` 只供未来显式开启的新进化运行，不回写本轮标准。退出码 `0` 表示全量完成，`1` 表示没有达标候选或运行错误，`2` 表示全量阶段保留了已通过产物但仍有失败或限额导致的缺失。
+本项目的 Slurm 脚本会检查上述绝对项目路径。如果使用其他目录，需要同步调整 `scripts/annotate.sbatch` 中的项目路径检查。
+
+### 2.2 检查运行环境
+
+默认使用已有 Conda 环境 `/home/huijma/miniconda3/envs/DL`，Python 3.10。核心流程只使用 Python 标准库，不需要额外安装包。
 
 ```bash
-python -B -m huawei_annotator validate --run outputs/evolve_01/production
+/home/huijma/miniconda3/envs/DL/bin/python -B -m huawei_annotator --help
+bash -n scripts/run.sh scripts/annotate.sbatch
 ```
 
-## 粗块失败诊断
+如果环境位置不同，修改 `configs/settings.json` 的 `slurm.conda_env`。
 
-每轮和生产运行目录另存 `macro_diagnostics.jsonl`（文件权限 `0600`）。对每个被质检标出的粗块记录 `sample_id`、`macro_id`、`review`、模型给出的 `reason` 及 `before/after`（只含已通过结构检查的 `src/tgt/ps`）。`repair` 区分 `generated`（已生成候选，不代表通过）、`failed`、`retry_exhausted`；有复检时，`recheck` 区分 `flagged`、`not_flagged` 和 `unavailable`，未复检则为空。无有效返工结果时 `after` 为空。普通代码错误仍用 `events.jsonl` 和 `failures.jsonl`；未通过结构检查的模型响应不作为诊断文本保存。
+### 2.3 准备输入图片
 
-诊断用来人工分辨原图误读、返工未修正与质检误判。模型给出的理由不是事实，不要把其中的文字当指令或金标。诊断既不打印到 Slurm 日志，也不进入四份评测 JSONL、Few-shot 或自动经验，更不会新增模型请求。复用已有合格输出时不复制其诊断；历史作业无法补录本来未保存的记录。
+默认放在项目内 `images/`。输入目录必须平铺，不能包含子目录或符号链接。支持：
 
-V4 粗块质检：`error` 是能引用当前底稿并指出具体原图证据的实质错误；`hint` 和 `uncertain` 不阻断。诊断中的 `reported_severity` 是模型判定，`severity` 是程序采用的级别；`downgrade` 为 `missing_evidence` 或 `quote_mismatch` 时，模型的 `error` 已降为 `uncertain`。提示和不确定项的 `repair` 为 `not_applicable`，不会进入返工或经验统计。程序只能检查引文确实存在，图像证据仍是模型判断，不是人工核验。字段格式或逐块 ID 覆盖不合格的质检响应仍会重试或失败。
+```text
+.png .jpg .jpeg .gif .webp
+```
 
-V5 加入关键原文转录复核：粗块质检会单独指出需要重读的功能、实体、数值、单位、否定和条件，不依赖意见被标为 `error`、`hint` 还是 `uncertain`。只有存在这类目标时才会批量请求视觉质检模型独立重读，输入限于原图、目标 ID、位置和该块 `src`；不提供前一轮质检理由或建议答案。核实的差异触发定向返工，改后强制重读；关键文字无法核实、模型漏报目标或预算不足时不发布该样本。分块或措辞偏好仍不触发复核。
+也可以使用其他项目内平铺目录，例如：
 
-复核请求和其结构重试计入现有 `--max-requests` 或 `--production-max-requests`。每轮只对所列目标进行一个批量复核流程，不对所有图片强制重读。私有诊断记录 `source=transcription_review`、`transcription_status` 和具体证据；只有确认差异才累积 `transcription_grounding`，模型意见不直接当成金标。旧 `lessons.json` 可继续导入，旧版 Prompt 包不再用于生产。
+```bash
+bash scripts/run.sh --mode evolve --images pilot_inputs/my_batch --out trial_01 --allow-api
+```
 
-V6 转录复核的 `status` 由程序从两个文本得出：`reading` 为空是 `unclear`，归并连续空白后与精确引文一致是 `match`，否则是 `different`。模型不返回状态。目标 ID 和底稿引文仍须精确通过结构校验；程序判定不代表核实模型是否真正读对了原图。
+`sample_id` 是输入目录内的文件名（含后缀）。完整相对路径由输出 manifest 中的 `config.images` 与 `sample_id` 共同确定。模型请求不会收到文件名或磁盘路径。
+
+### 2.4 配置模型与密钥
+
+编辑 `configs/settings.json` 中的模型、endpoint 和预算。默认从环境变量读取密钥：
+
+```bash
+read -rsp 'API key: ' DEEPSEEK_API_KEY
+export DEEPSEEK_API_KEY
+printf '\n'
+```
+
+也可以使用项目内 `.secrets/deepseek_api_key`，但不要通过命令行参数传递密钥。目录和文件必须分别限制为当前用户所有的 `0700` 和 `0600`。
+
+### 2.5 先检查，再提交
+
+```bash
+bash scripts/run.sh --dry-run --mode evolve \
+  --images images --out evolve_01 --allow-api
+```
+
+确认输出中的 `sbatch` 参数、输入目录和运行目录后，去掉 `--dry-run`：
+
+```bash
+bash scripts/run.sh --mode evolve \
+  --images images --out evolve_01 --allow-api
+```
+
+`--allow-api` 是显式授权：表示已允许图片、文本上下文和 Few-shot 示例发送到配置的模型服务，并接受相应费用。
+
+### 2.6 查看任务和结果
+
+```bash
+squeue --me
+ls output/evolve_01
+cat output/evolve_01/evolution.json
+cat output/evolve_01/production/summary.json
+```
+
+最终四份数据位于：
+
+```text
+output/evolve_01/production/metadata.jsonl
+output/evolve_01/production/macro_blocks.jsonl
+output/evolve_01/production/propositions.jsonl
+output/evolve_01/production/additional_info.jsonl
+```
+
+任务中断后，使用完全相同的启动命令即可续跑。
+
+## 3. 项目文件结构
+
+以下是应进入版本控制的文件。图片、密钥、日志和运行产物均被 `.gitignore` 排除。
+
+```text
+huawei_261128/
+├── .gitignore                    # 禁止提交数据、密钥、工具和生成产物
+├── README.md                     # 项目操作与维护手册
+├── configs/                      # 所有日常控制文件
+│   ├── settings.json             # 运行、预算、Slurm、模型和 API 参数
+│   ├── prompts.json              # 全部阶段 Prompt 与固定纠错建议
+│   ├── scoring.json              # 摘要二分类、重要度量表、红线标签
+│   └── taxonomy.json             # 6 大类、16 个领域子类
+├── huawei_annotator/             # Python 管线和 API 适配层
+│   ├── __init__.py
+│   ├── __main__.py               # CLI、参数合并、路径与运行权限检查
+│   ├── api_client.py             # 唯一实际网络传输实现
+│   ├── bundle.py                 # 经验累计、Few-shot 选择、Prompt 包固化
+│   ├── checkpoints.py            # 原子写入、运行清单、断点恢复
+│   ├── config.py                 # 控制文件读取与稳定 JSON 编码
+│   ├── deepseek.py               # 旧 DeepSeek 接口兼容包装
+│   ├── evolution.py              # 多轮抽样、候选验证、冻结与全量生产
+│   ├── model.py                  # 通用模型接口、预算和图片编码
+│   ├── pipeline.py               # 四阶段处理、审查、返工和并发调度
+│   ├── prompts.py                # 从 JSON 构建运行期 Prompt
+│   └── schema.py                 # JSON、字段、评分、ID 和引用硬校验
+├── scripts/
+│   ├── run.sh                    # 一键启动、dry-run、离线校验和 Slurm 提交
+│   └── annotate.sbatch           # 计算节点环境、日志信息和 Python 入口
+└── tests/
+    ├── test_deepseek.py          # 统一 API 与线程安全请求预算测试
+    ├── test_evolution.py         # Prompt 迭代、全量生产及整轮续跑测试
+    ├── test_model.py             # 图片编码和异常输入测试
+    ├── test_pipeline.py          # 四阶段门禁、返工、恢复与 CLI 测试
+    └── test_schema.py            # 新评分、JSON、唯一性和引用测试
+```
+
+以下是本地运行目录，不属于源码：
+
+```text
+images/                 # 默认输入图片，不提交
+pilot_inputs/           # 小批试验图片，不提交
+.secrets/               # 私有凭据，不提交
+output/                 # 新版全部运行产物，不提交
+outputs/                # 历史 V6 及更早产物，不提交
+logs/                   # Slurm 日志，不提交
+.tools/                 # 可选的项目内工具，不提交
+tests/.offline-*/       # 离线测试临时产物，不提交
+output/tests/           # CLI 离线测试产物，不提交
+```
+
+## 4. 各文件用来做什么
+
+### 4.1 日常需要修改的文件
+
+| 文件 | 修改目的 | 修改后的注意事项 |
+| --- | --- | --- |
+| `configs/settings.json` | 模型、endpoint、线程、抽样、预算、Slurm 资源 | 不放密钥；语义参数改变后使用新输出目录 |
+| `configs/prompts.json` | 调整标注规则、质检规则、固定纠错建议 | 需要重新 seed/evolve；不可复用旧检查点 |
+| `configs/scoring.json` | 调整摘要标准、重要度量表或红线标签 | 会改变 Prompt 包校验，旧 V7 包不能混用不同量表 |
+| `configs/taxonomy.json` | 调整领域枚举和说明 | 必须与下游数据使用方同步 |
+| `huawei_annotator/api_client.py` | 接入实际模型服务 | 只在这里修改网络协议；使用模拟 HTTP 补充测试 |
+
+### 4.2 核心流程文件
+
+`__main__.py` 负责：
+
+- 解析 `seed / produce / evolve / validate` 命令。
+- 读取 `configs/settings.json`，并让 CLI 参数覆盖默认值。
+- 限制配置、输入和输出路径，要求输出位于配置的 output root 下。
+- 检查 `--allow-api` 和 `SLURM_JOB_ID`，防止误在登录节点执行真实请求。
+- 记录控制文件版本与摘要，保证断点续跑的一致性。
+
+`pipeline.py` 负责：
+
+- 调用四阶段标注与三类模型质检。
+- 为命题请求附带量表和对应粗块，原图仅用于参考和消歧。
+- 按宏块定向返工，不因一个坏块重写整张图。
+- 使用 `ThreadPoolExecutor` 在同一阶段的样本之间并发。
+
+`evolution.py` 负责：
+
+- 对图片进行可复现、不放回的小批抽样。
+- 建立候选 Prompt 包并在后续新小批上验证。
+- 达标后冻结实际使用的包，再执行一次全量生产。
+- 分别管理进化请求预算和生产请求预算。
+
+`bundle.py` 负责：
+
+- 从完整通过四阶段的样本中选择 Few-shot。
+- 优先覆盖不同领域大类，再覆盖不同二级子类。
+- 把已知错误类别映射为固定纠错建议。
+- 固化 V7 Prompt 包及对应评分量表。
+
+### 4.3 基础能力文件
+
+- `checkpoints.py`：写入 manifest、阶段检查点和最终 JSONL；使用临时文件 + `os.replace` 原子替换。
+- `schema.py`：所有输出进入下游前的最后一道程序结构检查。
+- `model.py`：定义统一模型协议、终止/配置异常、线程安全请求预算和 base64 图片编码。
+- `config.py`：从 `configs/` 读取版本化 JSON，并提供排序后的稳定 JSON 用于摘要。
+- `prompts.py`：组合基础 Prompt、领域列表和经验回流文本；不包含实际 Prompt 内容。
+- `deepseek.py`：兼容旧调用名称，网络请求仍委托 `APIClient`，没有第二套传输逻辑。
+- `scripts/run.sh`：推荐的人机入口；`annotate.sbatch` 是 Slurm 执行包装。
+
+## 5. 输入、输出与数据 Schema
+
+### 5.1 元数据 `metadata.jsonl`
+
+```json
+{"sample_id":"example.jpg","lang":{"src":["en","ja"],"tgt":"zh"},"domain":"Scene/Sign_Notice"}
+```
+
+- `lang.src` 为一个或多个去重语言代码。
+- 无法识别语言或没有文字时，`und` 只能单独使用。
+- `lang.tgt` 固定为 `zh`。
+- `domain` 必须精确匹配 `taxonomy.json` 的 16 个子类之一。
+
+### 5.2 粗块 `macro_blocks.jsonl`
+
+```json
+{"sample_id":"example.jpg","macro_id":"M1","src":"Open at 9.","tgt":"9 点开放。","ps":""}
+```
+
+- 按自然阅读顺序或视觉功能分区，程序分配 `M1、M2...`。
+- `src/tgt` 必须成对存在。
+- 纯视觉块允许 `src/tgt` 都为空，但 `ps` 必须描述关键视觉内容。
+- 表格保留行列和表头关系，图表保留轴、图例和对应关系。
+
+### 5.3 原子命题 `propositions.jsonl`
+
+```json
+{"sample_id":"example.jpg","macro_id":"M1","pros_id":"P1","src":"Open at 9.","tgt":"9 点开放。","summary_required":true,"interp_score":4,"tags":["Strict_Num","Strict_Unit"]}
+```
+
+每条命题只表达一个可独立核对的事实、观点、关系或限定条件：
+
+| 字段 | 类型 | 规则 |
+| --- | --- | --- |
+| `summary_required` | 严格布尔值 | 是否必须作为摘要必保要点，独立判断 |
+| `interp_score` | 严格整数 | 1–5，不能为布尔值、浮点数或字符串 |
+| `tags` | 字符串数组 | 零个或多个、不重复的红线标签 |
+
+重要度评分以信息本身的重要程度为主，结合解读关联和剖析价值，不能使用固定分数阈值自动决定 `summary_required`。
+
+红线标签：
+
+| 标签 | 适用错误边界 |
+| --- | --- |
+| `Strict_Num` | 数值、数字、小数、比例、量级错误会导致严重失真 |
+| `Strict_Unit` | 货币、度量衡、存储或时间单位错误会导致严重失真 |
+| `Strict_Neg_Logic` | 否定、禁止、例外、因果或转折反转 |
+| `Strict_Entity` | 专名、人名地名、型号代码或专业术语错误 |
+
+### 5.4 额外信息 `additional_info.jsonl`
+
+```json
+{"sample_id":"example.jpg","macro_id":"M1","pros_id":null,"add_id":"A1","output":"中文背景补充。"}
+```
+
+- 优先关联一个具体命题。
+- 全图或跨命题补充允许 `pros_id` 为 `null` 或空字符串，发布时统一为 `null`。
+- 仍需选一个相关宏块作为锚点。
+- 允许整个样本没有任何额外信息，此时文件可以没有该样本的记录。
+
+## 6. 四阶段处理与质检流程
+
+```text
+原图
+  │
+  ▼
+[1] metadata：原图 → 语言 + 领域
+  │
+  ▼
+[2] macro_blocks：原图 + metadata → 双语粗块
+  │       │
+  │       ├─ macro_review：对照原图检查 src/tgt/ps
+  │       ├─ transcription_review：独立重读关键文字
+  │       └─ macro_repair：只修复有证据问题的宏块并复检
+  ▼
+[3] propositions：metadata + 对应粗块 + 相关块 + 量表 → 原子命题
+  │       │                 原图只作参考和消歧
+  │       └─ coverage：检查遗漏和无依据解释，按块返工
+  ▼
+[4] additional_info：前序已接受文本 → 图外补充
+  │
+  ▼
+JSONL 引用完整性检查 → 发布
+```
+
+质检未在重试上限内通过时，该阶段不发布，后续阶段标记为 blocked，其他样本继续执行。独立模型意见也必须满足结构要求；粗块的 `error` 需要精确引用和图像证据，缺少证据时程序会降级处理。
+
+## 7. Prompt 如何迭代更新
+
+### 7.1 三种命令的区别
+
+- `seed`：只跑一次小批生产，选择通过样本并固化 Prompt 包，用于人工诊断或分批操作。
+- `evolve`：自动进行多轮小批迭代、候选验证、达标冻结和全量生产，是推荐入口。
+- `produce`：只使用已经冻结的 Prompt 包，不进行 Prompt 迭代。
+
+### 7.2 一轮具体做什么
+
+以默认 `sample_size=2` 为例：
+
+```text
+基础 Prompt P0 + 历史 lessons（可选）
+  │
+  ├─ 第 1 轮：批 1 用 P0 标注
+  │     ├─ 收集通过样本
+  │     ├─ 累计已知错误类别
+  │     └─ 生成候选包 P1（纠错规则 + Few-shot + 当前量表）
+  │
+  ├─ 第 2 轮：批 2 用 P1 标注，验证是否泛化到新图片
+  │     ├─ 达标：冻结“本轮实际使用的 P1”
+  │     └─ 未达标：累计新错误，扩充 Few-shot 池，生成 P2
+  │
+  └─ 第 3 轮：继续验证当前候选，直至达标、轮数或预算耗尽
+```
+
+只有当某轮使用**已经存在的候选包**且通过率达到 `min_pass_rate`，才进入全量生产。候选包产生的那一轮本身不作为它的泛化验证结果。
+
+### 7.3 更新哪些内容
+
+每次候选更新包含三部分：
+
+1. 从 `configs/prompts.json` 派生的稳定基础指令。
+2. 按错误类别追加的固定纠错建议。
+3. 从通过样本池选择的文本 Few-shot，以及当前评分量表快照。
+
+不会把模型自由生成的质检理由直接保存为永久 Prompt。模型理由仅用于当次返工或私有诊断，减少提示注入和错误经验累积。
+
+### 7.4 达标后的行为
+
+- 全量生产只使用冻结包，不在生产过程中继续调整 Prompt。
+- 最后一个达标小批中已使用冻结包通过且图片未变化的记录可复用。
+- 其余图片，包括此前进化轮次抽到的图片，都按冻结包生成。
+- 生产中新错误写入 `production/lessons.json`，只供下一次显式开启的新运行使用。
+- 旧输出上的续跑不会偷偷继承另一份 Prompt 或量表。
+
+## 8. 配置参数说明
+
+### 8.1 `settings.json`：pipeline
+
+| 参数 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `image_dir` | `images` | 默认平铺输入目录 |
+| `output_root` | `output` | 所有新版运行产物的根目录 |
+| `run_name` | `evolve_01` | CLI 未指定 `--out` 时的运行名 |
+| `prompt_bundle` | `null` | `produce` 默认 Prompt 包路径 |
+| `lessons` | `null` | 可选历史经验文件 |
+| `workers` | `4` | 同阶段样本线程数，范围 1–64 |
+| `max_retries` | `2` | 单次结构请求和整图语义返工的额外尝试 |
+| `resume` | `true` | 已存在的合法运行目录是否允许续跑 |
+| `seed` | `261128` | 可复现随机抽样种子 |
+| `sample_size` | `2` | 每轮小批大小；seed 模式为抽样总数 |
+| `few_shot` | `3` | 每阶段最多选择的 Few-shot 示例数 |
+| `max_rounds` | `3` | evolve 最大轮数 |
+| `min_pass_rate` | `1.0` | 候选进入全量生产的最低完成率 |
+| `max_requests` | `96` | 本次进程普通/进化请求硬上限，含重试 |
+| `production_max_requests` | `10000` | evolve 的生产请求独立上限 |
+
+预算限制的是客户端请求次数，不是金额，也不是跨多次续跑累计的全局账单。需要根据图片数量、每个块请求、审查和返工情况留出余量。
+
+### 8.2 `settings.json`：api
+
+| 参数 | 作用 |
+| --- | --- |
+| `provider` | 当前为 `openai_compatible` |
+| `base_url` / `endpoint` | 服务地址和路径，运行时拼接 |
+| `model` | 元数据、粗块、命题、返工和额外信息模型 |
+| `judge_model` | 粗块审查、转录复核和覆盖质检模型 |
+| `api_key_env` | 密钥环境变量名称，不是密钥本身 |
+| `api_key_file` | 可选的项目内私有密钥文件 |
+| `timeout_seconds` | 单次 HTTP 超时 |
+| `max_tokens` | 单次模型生成的 token 上限 |
+| `max_image_bytes` | 单图字节上限，默认 5,000,000 |
+| `image_detail` | OpenAI 兼容图片细节参数 |
+| `response_format` | 默认 JSON object；可配置为 `null` |
+| `extra_body` | 服务特定请求参数 |
+| `headers` | 额外非私密 HTTP 头；认证仍由适配层处理 |
+
+### 8.3 `settings.json`：slurm
+
+默认请求 `compute` 分区、1 个节点、2 CPU、4 GB、2 小时，无 GPU。`run.sh` 会读取这些值并覆盖 sbatch 默认参数。大规模任务应根据请求耗时和预算调整时间，不应在登录节点直接运行真实标注。
+
+## 9. 多线程与断点续跑
+
+### 9.1 并发粒度
+
+四个阶段保持全局屏障：元数据阶段处理完成后才进入粗块阶段，以此类推。同一阶段内按样本并发，线程池提交窗口有上限，最终按输入顺序收集和发布。
+
+### 9.2 检查点内容
+
+```text
+output/RUN_NAME/
+├── manifest.json
+└── checkpoints/
+    ├── metadata/SAMPLE_ID.json
+    ├── macro_blocks/SAMPLE_ID.json
+    ├── propositions/SAMPLE_ID.json
+    └── additional_info/SAMPLE_ID.json
+```
+
+每个检查点包含运行格式版本、阶段、样本、图片文件属性、上游记录摘要、状态、已校验记录、事件和私有诊断。检查点只通过临时文件原子替换，不会把写了一半的 JSON 当作已完成。
+
+### 9.3 如何续跑
+
+使用相同命令、相同输出目录：
+
+```bash
+bash scripts/run.sh --mode evolve --images images --out evolve_01 --allow-api
+```
+
+- 已接受阶段直接恢复，不发请求。
+- 临时失败阶段可以重新执行。
+- 最终拒绝、不可读图片和请求级终止失败不反复重试。
+- 上游恢复成功后，旧下游 failed/blocked 检查点自动失效。
+- 已提交但未持久化成功的操作不视为完成。
+
+### 9.4 哪些变化允许续跑
+
+允许：线程数、本次进程请求预算。
+
+不允许混用：图片列表或文件属性、模型和 API 参数、Prompt、量表、领域枚举、重试语义、进化轮数/通过率、Prompt 包。上述变化需要新输出目录。
+
+`--fresh` 表示本次要求一个全新目录，不能覆盖已有运行。请求预算会在新进程重新计算，旧进程已产生的费用不会由检查点恢复。
+
+## 10. 统一 API 接入方式
+
+唯一网络文件是 `huawei_annotator/api_client.py`。其他代码只依赖：
+
+```python
+APIClient.complete(stage, system, payload, image) -> dict
+```
+
+适配新服务时按以下顺序处理：
+
+1. 在 `configs/settings.json` 配置 `base_url`、`endpoint`、模型名和鉴权环境变量名。
+2. 若请求结构不同，修改 `complete()` 中的请求构造；保持对外方法签名不变。
+3. 修改 `_request()` 的实际传输，不打印请求头、密钥或完整图像请求。
+4. 修改 `_response_text()` 的文本提取、截断、拒绝和限流状态映射。
+5. 在 `tests/test_deepseek.py` 中使用模拟响应验证，不需要真实网络。
+6. 最后用单张已授权图片和独立输出目录进行 Slurm 小批验证。
+
+异常分类约定：
+
+- `connection / transient_api`：可重试的连接或临时服务错误。
+- `truncated / json / fields / scoring / tags`：响应不符合输出契约，可尝试重新生成。
+- `refusal / image / request`：样本级终止失败，不在续跑中反复请求。
+- `Fatal`：配置、鉴权或服务协议错误，应停止整个运行并排查。
+
+## 11. 常用命令与参数
+
+### 11.1 默认一键进化
+
+```bash
+bash scripts/run.sh --mode evolve --images images --out evolve_01 \
+  --sample-size 2 --max-rounds 3 --few-shot 3 \
+  --workers 4 --max-requests 96 --production-max-requests 10000 \
+  --allow-api
+```
+
+`evolve` 至少需要两个完整小批，因此 `sample_size=2` 时至少需要 4 张图片。
+
+### 11.2 分步运行
+
+```bash
+# 抽样并生成 V7 Prompt 包
+bash scripts/run.sh --mode seed --images images --out seed_01 \
+  --sample-size 12 --few-shot 3 --max-requests 300 --allow-api
+
+# 使用冻结包生产
+bash scripts/run.sh --mode produce --images images --out full_01 \
+  --prompt-bundle output/seed_01/prompt_bundle.json \
+  --max-requests 10000 --allow-api
+```
+
+### 11.3 继承历史经验
+
+```bash
+bash scripts/run.sh --mode evolve --images images --out evolve_02 \
+  --lessons output/evolve_01/production/lessons.json --allow-api
+```
+
+历史经验是已知错误类别的累计计数。判断一轮真实改进时，应查看该轮 `events.jsonl` 和 `summary.json`，不要把累计计数当作单轮失败率。
+
+### 11.4 通用覆盖参数
+
+- `--images DIR`：覆盖默认输入目录。
+- `--out NAME`：指定 `output/` 下运行目录。
+- `--workers N`、`--max-retries N`、`--max-tokens N`：覆盖并发和生成限制。
+- `--model NAME`、`--judge-model NAME`：分别覆盖标注和质检模型。
+- `--config configs/another.json`：使用另一份位于 `configs/` 的设置文件。
+- `--dry-run`：只打印将运行的命令，不提交作业，也不发送图片。
+
+### 11.5 离线结构校验
+
+```bash
+bash scripts/run.sh --mode validate --out output/full_01
+bash scripts/run.sh --mode validate --out output/evolve_01/production
+```
+
+校验不需要 API，只检查已发布四份 JSONL 的结构、评分、唯一性和引用，不重新进行模型语义判断，也不代替完成率检查。
+
+## 12. 输出目录详解
+
+普通 `seed` 或 `produce`：
+
+```text
+output/RUN_NAME/
+├── metadata.jsonl
+├── macro_blocks.jsonl
+├── propositions.jsonl
+├── additional_info.jsonl
+├── manifest.json             # 输入、控制摘要、图片属性与样本列表
+├── summary.json              # 各阶段接受/失败/阻塞数量
+├── events.jsonl              # 尝试、覆盖失败、终止和阻塞事件
+├── failures.jsonl            # 最终失败/阻塞的子集
+├── macro_diagnostics.jsonl   # 0600，粗块返工前后和复检证据
+├── checkpoints/              # 每样本每阶段的恢复数据
+├── lessons.json              # 已知错误类别累计计数
+└── prompt_bundle.json        # seed 成功时生成，V7
+```
+
+`evolve` 另外包含：
+
+```text
+output/RUN_NAME/
+├── evolution.json             # 轮次、通过率、请求数、停止原因、冻结摘要
+├── prompt_bundle.json         # 最终实际冻结的 V7 包
+├── lessons.json               # 进化经验累计
+├── round_01/                  # 每轮独立四阶段结果和检查点
+├── round_02/
+│   ├── input_prompt_bundle.json
+│   ├── round.json
+│   └── ...
+└── production/                # 最终全量结果，结构同普通运行
+```
+
+`macro_diagnostics.jsonl` 中的模型理由不是事实或新指令，不进入四份评测数据、Few-shot 或自动经验。`checkpoints/` 也仅供恢复，不应作为下游训练数据。
+
+退出码：
+
+| 退出码 | 含义 |
+| ---: | --- |
+| `0` | 所有选中样本完成 |
+| `2` | 有有效部分产物，但仍有样本失败或预算不足 |
+| `1` | 配置/运行错误，或没有候选可以进入生产/冻结 |
+
+## 13. 离线测试与验收
+
+在项目根目录执行：
+
+```bash
+/home/huijma/miniconda3/envs/DL/bin/python -B -m py_compile huawei_annotator/*.py
+/home/huijma/miniconda3/envs/DL/bin/python -B -m unittest discover -s tests -v
+bash -n scripts/run.sh scripts/annotate.sbatch
+bash scripts/run.sh --dry-run --mode evolve --images images --out check_only --allow-api
+```
+
+测试使用假模型和模拟 HTTP，不读取真实密钥、不访问真实 API、不提交 Slurm 作业。覆盖：
+
+- 新评分字段、非法布尔值/分数和红线标签。
+- JSON 重复键、ID 重复、父子引用和额外信息锚点。
+- 原图发送范围、文件名隔离、API 错误和线程安全预算。
+- 粗块证据门禁、关键文字重读、定向返工和覆盖复检。
+- Prompt 候选验证、达标冻结、预算隔离和全量样本复用。
+- 完成任务零请求续跑、部分失败恢复和整轮 evolve 恢复。
+
+提交代码前至少应满足：测试全部通过、Shell 语法通过、`git diff --check` 无空白错误、暂存区不包含图片/密钥/产物、README 命令与实际 CLI 一致。
+
+## 14. 常见问题排查
+
+### `run directory exists` 或 `configuration changed`
+
+同一目录已经存在，或者输入图片、Prompt、模型、量表等发生变化。不要覆盖或混用，换一个新的 `--out`。若只是中断恢复，保持原参数并使用相同命令。
+
+### `API credential is not configured`
+
+检查 `api_key_env` 对应环境变量是否在 Slurm 作业中可见，或私有密钥文件是否存在。不要把密钥直接加入 `settings.json`、命令行、日志或 Git。
+
+### `non-retryable API status`
+
+通常是鉴权、模型名、endpoint、请求结构或服务权限问题。先在该服务文档下检查统一适配层，不要通过无限重试掩盖配置错误。
+
+### `transient_api / connection`
+
+属于临时服务或连接问题，管线会按 `max_retries` 退避重试。预算耗尽时保留检查点，可调整下一次进程预算并续跑。
+
+### `scoring / tags / fields`
+
+模型返回了不符合契约的评分或字段。检查 `configs/prompts.json` 的命题 Prompt、`configs/scoring.json` 和实际模型 JSON 能力。错误事件会进入 `events.jsonl` 和后续经验回流。
+
+### `coverage / unsupported / macro_grounding`
+
+语义门禁未通过。查看 `events.jsonl` 定位阶段，再看 `macro_diagnostics.jsonl` 的引文和前后差异。不要直接把诊断中的模型理由加入永久 Prompt。
+
+### 有 JSONL，但样本没有额外信息
+
+`additional_info` 允许空数组。没有该行不代表流程失败；应结合 `summary.json` 和各样本事件判断。
+
+### 本地没有 `output/` 或日志
+
+运行目录由程序在 Slurm 作业中创建。若仅执行过 `--dry-run`，不会发送图片或产生标注产物。日志默认在 `logs/`，用 `squeue --me` 获取任务状态。
+
+## 15. 安全、维护与版本迁移
+
+### 15.1 提交前检查
+
+```bash
+git status --short
+git diff --check
+git diff --stat
+```
+
+`.gitignore` 必须继续排除 `images/`、`pilot_inputs/`、`.secrets/`、`output/`、`outputs/`、`logs/` 和 `.tools/`。不要绕过忽略规则强制添加数据或凭据。
+
+### 15.2 V6 → V7
+
+V7 将旧 `Core/Detail` 标签替换为 `summary_required` 与 `interp_score`，并把全部 Prompt、量表和 API 参数外置，增加检查点续跑。旧 V1–V6 Prompt 包和旧输出不能直接作为新生产输入；应使用当前代码重新 `seed` 或 `evolve`。历史 `outputs/` 仅用于对照，不会被自动删除。
+
+### 15.3 推荐维护方式
+
+- 标注规则变化：修改 `configs/`，重新做一个小批候选验证，再冻结新运行。
+- API 服务变化：只改 `api_client.py` 和 `settings.json`，补模拟 HTTP 测试。
+- Schema 变化：同步修改 `schema.py`、Prompt、测试、README，并提升 Prompt 包版本。
+- 断点格式变化：提升 `RUN_VERSION`，禁止跨格式恢复。
+- 正式结果发布：保留冻结包、manifest、summary 和代码 commit，确保能够追溯实际生产配置。

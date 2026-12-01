@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "domains": {
+    "Scene/Sign_Notice": "路牌、标语、公告",
+    "Scene/Menu_Retail": "菜单、包装、零售海报",
+    "Scene/UI_Screenshot": "界面截图、社交贴、弹窗",
+    "Document/Manual_Guide": "说明书、指南、注意事项",
+    "Document/News_Article": "报刊、杂志、多栏长文",
+    "Document/Legal_Official": "合同、证件、公文",
+    "Table/Financial_Report": "财报、预算、汇率税率表",
+    "Table/Spec_Compare": "参数对比、课程时刻表",
+    "Table/Receipt_Form": "发票、小票、单据表单",
+    "Chart/Bar_Line": "柱状、折线、面积图",
+    "Chart/Pie_Proportion": "饼图、环形、堆叠占比图",
+    "Chart/Complex_Plot": "散点、热力、雷达、双轴混合图",
+    "Infographic/Flow_Arch": "流程图、架构图、时间轴",
+    "Infographic/Poster_Summary": "科普长图、商业信息图、混排海报",
+    "Academic/Formula_Theorem": "含公式或定理的论文教材截图",
+    "Academic/STEM_Diagram": "电路、生物医学、化学结构、地图"
+  }
+}

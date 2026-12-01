@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from huawei_annotator.__main__ import validate_output
+from huawei_annotator.__main__ import PROJECT, validate_output
 from huawei_annotator.bundle import load_bundle
 from huawei_annotator.evolution import EvolutionConfig, evolve, sample_batches
 from huawei_annotator.schema import Invalid
@@ -33,7 +33,7 @@ class ToyModel:
         if stage == "macro_repair":
             return {"macro_blocks": data["macro_blocks"]}
         if stage == "propositions":
-            return {"propositions": [{"src": "Exit 7", "tgt": "7 号出口", "tags": ["Core", "Strict_Num"]}]}
+            return {"propositions": [{"src": "Exit 7", "tgt": "7 号出口", "summary_required": True, "interp_score": 4, "tags": ["Strict_Num"]}]}
         if stage == "coverage":
             return {"reviewed_macro_ids": ["M1"], "issues": []}
         if stage == "additional_info":
@@ -150,20 +150,32 @@ class EvolutionTests(unittest.TestCase):
             self.assertEqual(report["stop_reason"], reason)
             self.assertFalse((out / "production").exists())
 
+    def test_evolve_resumes_completed_production_without_new_requests(self):
+        model = ToyModel()
+        target = self.root / "resume_complete"
+        settings = replace(self.config, max_rounds=2)
+        first = evolve(self.paths, target, model, settings, config={}, progress=lambda _: None)
+        self.assertEqual(first, 0)
+        resumed_model = ToyModel()
+        second = evolve(self.paths, target, resumed_model, settings,
+                        config={}, progress=lambda _: None, resume=True)
+        self.assertEqual(second, 0)
+        self.assertEqual(resumed_model.calls, [])
+        self.assertEqual(validate_output(target / "production"), {"metadata": 7, "macro_blocks": 7,
+                                                                   "propositions": 7, "additional_info": 0})
+
     def test_cli_wires_both_explicit_budgets_to_the_complete_cycle(self):
         from unittest.mock import patch
         from huawei_annotator.__main__ import main
 
         model = ToyModel()
-        out = self.root / "cli"
-        args = ["evolve", "--provider", "deepseek", "--allow-api", "--images", str(self.images),
-                "--out", str(out), "--production-max-requests", "40", "--workers", "1"]
+        out = PROJECT / "output" / "tests" / self.root.name / "cli"
+        args = ["evolve", "--allow-api", "--images", str(self.images),
+                "--out", str(out), "--production-max-requests", "40", "--max-requests", "40", "--workers", "1"]
         with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
-            "huawei_annotator.__main__.DeepSeek", return_value=model,
-        ) as backend, patch("sys.stderr"), patch("builtins.print"):
-            self.assertEqual(main(args), 1)
-            backend.assert_not_called()
-            self.assertEqual(main(args + ["--max-requests", "40"]), 0)
+            "huawei_annotator.__main__.APIClient", return_value=model,
+        ), patch("sys.stderr"), patch("builtins.print"):
+            self.assertEqual(main(args), 0)
         report = read_json(out / "evolution.json")
         self.assertEqual(report["requests"]["evolution"], {"limit": 40, "used": 24})
         self.assertEqual(report["requests"]["production"], {"limit": 40, "used": 30})

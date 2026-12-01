@@ -1,18 +1,27 @@
-"""CLI for prompt seeding, production and offline JSONL validation."""
+"""CLI for seeded, evolving and resumable four-stage annotation."""
 import argparse
+from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sys
 
-from .bundle import apply_lessons, collect_lessons, freeze, load_bundle, load_lessons
-from .deepseek import DEFAULT_DEEPSEEK_MODEL, DeepSeek
+from .api_client import APIClient
+from .bundle import BUNDLE_VERSION, apply_lessons, collect_lessons, freeze, load_bundle, load_lessons
+from .checkpoints import fingerprint, write_json
+from .config import CONFIG_DIR, PROJECT, load_control
 from .evolution import EvolutionConfig, evolve
-from .model import Claude, DEFAULT_MODEL, Fatal, RequestBudget
-from .pipeline import Pipeline, discover, run, seed_sample, write_json
-from .schema import Invalid, STAGES, parse_json, require, validate_links
+from .model import Fatal, RequestBudget
+from .pipeline import Pipeline, discover, run, seed_sample
+from .schema import Invalid, STAGES, keys, parse_json, require, validate_links
 
-PROJECT = Path(__file__).resolve().parents[1]
+PIPELINE_KEYS = {"image_dir", "output_root", "run_name", "prompt_bundle", "lessons", "workers",
+                 "max_retries", "resume", "seed", "sample_size", "few_shot", "max_rounds",
+                 "min_pass_rate", "max_requests", "production_max_requests"}
+API_KEYS = {"provider", "base_url", "endpoint", "model", "judge_model", "api_key_env", "api_key_file",
+            "timeout_seconds", "max_tokens", "max_image_bytes", "image_detail", "response_format",
+            "extra_body", "headers"}
 
 
 def bounded(lo, hi):
@@ -32,46 +41,66 @@ def pass_rate(value):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Stage-gated multilingual image annotation")
+    p = argparse.ArgumentParser(description="Resumable multilingual image annotation")
+    p.add_argument("--config", default="configs/settings.json", help="runtime/API JSON inside configs/")
     sub = p.add_subparsers(dest="command", required=True)
     for name, help_text in [("seed", "sample, annotate and freeze few-shot prompts"),
-                            ("produce", "annotate the full flat image directory"),
+                            ("produce", "annotate all images with a frozen prompt bundle"),
                             ("evolve", "improve on small batches, freeze, and produce once")]:
         worker = sub.add_parser(name, help=help_text)
-        worker.add_argument("--images", default="images", help="flat image directory inside the project")
-        worker.add_argument("--out", required=True, help="new run directory inside the project")
-        worker.add_argument("--workers", type=bounded(1, 32), default=4)
-        worker.add_argument("--max-retries", type=bounded(0, 8), default=2)
-        worker.add_argument("--max-tokens", type=bounded(256, 128000), default=16000)
-        worker.add_argument("--provider", choices=("claude", "deepseek"), default="claude")
-        worker.add_argument("--model", help="defaults to the provider's vision model")
-        worker.add_argument("--judge-model", help="defaults to the provider's default model")
-        worker.add_argument("--max-requests", type=bounded(1, 1_000_000), help="hard limit on client requests, including retries")
-        worker.add_argument("--effort", choices=("low", "medium", "high"), default="medium")
-        worker.add_argument("--no-fallback", action="store_true")
-        worker.add_argument("--allow-api", action="store_true", help="authorize sharing input with the API and incurring charges")
-    for command, minimum, default in [("seed", 1, 12), ("evolve", 2, 2)]:
+        worker.add_argument("--images", help="flat image directory inside the project")
+        worker.add_argument("--out", help="run name or directory under the configured output root")
+        worker.add_argument("--workers", type=bounded(1, 64))
+        worker.add_argument("--max-retries", type=bounded(0, 8))
+        worker.add_argument("--max-tokens", type=bounded(256, 128000))
+        worker.add_argument("--model")
+        worker.add_argument("--judge-model")
+        worker.add_argument("--max-requests", type=bounded(1, 1_000_000))
+        worker.add_argument("--allow-api", action="store_true",
+                            help="authorize image/context sharing and API charges")
+        worker.add_argument("--fresh", action="store_true", help="require a new output directory")
+    for command, minimum in [("seed", 1), ("evolve", 2)]:
         seed = sub.choices[command]
-        seed.add_argument("--sample-size", type=bounded(minimum, 10000), default=default)
-        seed.add_argument("--seed", type=int, default=0)
-        seed.add_argument("--few-shot", type=bounded(1, 8), default=3)
-        seed.add_argument("--lessons", help="apply a previous run's lessons.json before generation")
+        seed.add_argument("--sample-size", type=bounded(minimum, 10000))
+        seed.add_argument("--seed", type=int)
+        seed.add_argument("--few-shot", type=bounded(1, 8))
+        seed.add_argument("--lessons")
     cycle = sub.choices["evolve"]
-    cycle.add_argument("--max-rounds", type=bounded(2, 100), default=3)
-    cycle.add_argument("--min-pass-rate", type=pass_rate, default=1.0)
-    cycle.add_argument("--production-max-requests", type=bounded(1, 1_000_000), required=True)
-    sub.choices["produce"].add_argument("--prompt-bundle", required=True)
+    cycle.add_argument("--max-rounds", type=bounded(2, 100))
+    cycle.add_argument("--min-pass-rate", type=pass_rate)
+    cycle.add_argument("--production-max-requests", type=bounded(1, 1_000_000))
+    sub.choices["produce"].add_argument("--prompt-bundle")
     sub.add_parser("validate", help="check JSONL structure and references offline").add_argument("--run", required=True)
     return p
 
 
 def inside_project(value):
-    path = PROJECT / value
-    # Refuse aliases so the input/output locations in the manifest are unambiguous.
+    path = PROJECT / Path(value)
     resolved = path.resolve()
     require(resolved.is_relative_to(PROJECT), "path", "path is outside the project")
     require(resolved == Path(os.path.abspath(path)), "path", "symlinked paths are not accepted")
     return resolved
+
+
+def load_settings(value):
+    path = inside_project(value)
+    require(path.parent == CONFIG_DIR, "path", "settings must be stored directly in configs/")
+    settings = parse_json(path.read_text(encoding="utf-8"))
+    keys(settings, {"version", "pipeline", "slurm", "api"})
+    keys(settings["slurm"], {"conda_env", "partition", "cpus", "memory", "time"})
+    require(settings["version"] == 1, "config", "unsupported settings version")
+    keys(settings["pipeline"], PIPELINE_KEYS)
+    keys(settings["api"], API_KEYS)
+    return settings
+
+
+def output_path(value, root_value):
+    root = inside_project(root_value)
+    raw = Path(value)
+    project_candidate = inside_project(raw)
+    output = project_candidate if project_candidate.is_relative_to(root) else inside_project(root / raw)
+    require(output != root and output.is_relative_to(root), "path", "run output must be below the output root")
+    return output
 
 
 def read_jsonl(path):
@@ -90,66 +119,82 @@ def validate_output(directory):
     return {stage: len(table) for stage, table in tables.items()}
 
 
-def annotate(args):
+def pick(args, name, configured):
+    value = getattr(args, name, None)
+    return configured if value is None else value
+
+
+def annotate(args, settings):
     require(args.allow_api, "authorization", "pass --allow-api only after approving data sharing and API charges")
     require(bool(os.environ.get("SLURM_JOB_ID")), "slurm", "run annotation within an approved Slurm job")
-    images = inside_project(args.images)
-    output = inside_project(args.out)
-    require(not output.exists(), "path", "run directory must not already exist")
-    require(not output.is_relative_to(images), "path", "run directory must not be inside the flat image directory")
+    pipeline_settings, api = settings["pipeline"], deepcopy(settings["api"])
+    images = inside_project(pick(args, "images", pipeline_settings["image_dir"]))
+    output = output_path(pick(args, "out", pipeline_settings["run_name"]), pipeline_settings["output_root"])
+    require(not output.is_relative_to(images), "path", "run directory must not be inside the image directory")
     paths = discover(images)
-    use_deepseek = args.provider == "deepseek"
-    default_model = DEFAULT_DEEPSEEK_MODEL if use_deepseek else DEFAULT_MODEL
-    model_name = args.model or default_model
-    judge_model = args.judge_model or default_model
+    workers = pick(args, "workers", pipeline_settings["workers"])
+    retries = pick(args, "max_retries", pipeline_settings["max_retries"])
+    require(type(workers) is int and 1 <= workers <= 64, "config", "workers must be from 1 to 64")
+    require(type(retries) is int and 0 <= retries <= 8, "config", "max_retries must be from 0 to 8")
+    api["model"] = pick(args, "model", api["model"])
+    api["judge_model"] = pick(args, "judge_model", api["judge_model"])
+    api["max_tokens"] = pick(args, "max_tokens", api["max_tokens"])
+    max_requests = pick(args, "max_requests", pipeline_settings["max_requests"])
+    controls = {name: load_control(name)["version"] for name in ("taxonomy", "scoring", "prompts")}
+    digests = {name: sha256((CONFIG_DIR / f"{name}.json").read_bytes()).hexdigest() for name in controls}
     config = {"command": args.command, "images": images.relative_to(PROJECT).as_posix(),
-              "provider": args.provider, "model": model_name, "judge_model": judge_model,
-              "effort": None if use_deepseek else args.effort,
-              "workers": args.workers, "max_retries": args.max_retries, "max_tokens": args.max_tokens,
-              "max_requests": args.max_requests,
-              "server_fallback": not use_deepseek and not args.no_fallback}
-    examples = {}
-    previous = None
-    settings = None
+              "workers": workers, "max_retries": retries, "max_requests": max_requests,
+              "api": {"provider": api["provider"], "base_url": api["base_url"], "model": api["model"],
+                      "judge_model": api["judge_model"], "max_tokens": api["max_tokens"]},
+              "api_settings_sha256": fingerprint(api), "bundle_schema_version": BUNDLE_VERSION,
+              "control_versions": controls, "control_sha256": digests}
+    examples, previous, evolution_settings = {}, None, None
+    resume = pipeline_settings["resume"] and not args.fresh
     if args.command in {"seed", "evolve"}:
+        sample_size = pick(args, "sample_size", pipeline_settings["sample_size"])
+        seed = pick(args, "seed", pipeline_settings["seed"])
+        few_shot = pick(args, "few_shot", pipeline_settings["few_shot"])
         if args.command == "seed":
-            paths = seed_sample(paths, args.sample_size, args.seed)
+            paths = seed_sample(paths, sample_size, seed)
         else:
-            require(args.max_requests is not None, "budget", "evolve requires an explicit --max-requests budget")
-            require(len(paths) >= 2 * args.sample_size, "evolution", "need at least two complete mini-batches")
-            settings = EvolutionConfig(args.sample_size, args.max_rounds, args.seed, args.few_shot,
-                                       args.min_pass_rate, args.max_requests, args.production_max_requests,
-                                       args.workers, args.max_retries)
-            config.update(max_rounds=args.max_rounds, min_pass_rate=args.min_pass_rate,
-                          production_max_requests=args.production_max_requests)
-        config.update(seed=args.seed, sample_size=args.sample_size, few_shot=args.few_shot)
-        if args.lessons:
-            previous, digest = load_lessons(inside_project(args.lessons))
+            production_requests = pick(args, "production_max_requests", pipeline_settings["production_max_requests"])
+            require(max_requests is not None and production_requests is not None,
+                    "budget", "evolve requires both request budgets")
+            evolution_settings = EvolutionConfig(
+                sample_size, pick(args, "max_rounds", pipeline_settings["max_rounds"]), seed, few_shot,
+                pick(args, "min_pass_rate", pipeline_settings["min_pass_rate"]), max_requests,
+                production_requests, workers, retries)
+            config.update(production_max_requests=production_requests,
+                          max_rounds=evolution_settings.max_rounds,
+                          min_pass_rate=evolution_settings.min_pass_rate)
+        config.update(seed=seed, sample_size=sample_size, few_shot=few_shot)
+        lessons_path = pick(args, "lessons", pipeline_settings["lessons"])
+        if lessons_path:
+            previous, digest = load_lessons(inside_project(lessons_path))
             config["input_lessons_sha256"] = digest
         prompts = apply_lessons(collect_lessons((), previous))
     else:
-        bundle, digest = load_bundle(inside_project(args.prompt_bundle))
+        bundle_path = pick(args, "prompt_bundle", pipeline_settings["prompt_bundle"])
+        require(bundle_path, "config", "produce requires --prompt-bundle or pipeline.prompt_bundle")
+        bundle, digest = load_bundle(inside_project(bundle_path))
         prompts, examples = bundle["prompts"], bundle["examples"]
         config["prompt_bundle_sha256"] = digest
         previous = {"error_counts": bundle["error_counts"]}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if use_deepseek:
-        backend = DeepSeek(model=model_name, judge_model=judge_model, max_tokens=args.max_tokens)
-    else:
-        backend = Claude(model=model_name, judge_model=judge_model, max_tokens=args.max_tokens,
-                         effort=args.effort, fallback=not args.no_fallback)
+    output.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    backend = APIClient(api)
     try:
-        if settings is not None:
-            return evolve(paths, output, backend, settings, config=config, previous=previous)
-        model = backend if args.max_requests is None else RequestBudget(backend, args.max_requests)
-        samples = run(paths, output, Pipeline(model, prompts, examples, retries=args.max_retries),
-                      args.workers, config=config)
+        if evolution_settings is not None:
+            return evolve(paths, output, backend, evolution_settings, config=config,
+                          previous=previous, resume=resume)
+        model = backend if max_requests is None else RequestBudget(backend, max_requests)
+        samples = run(paths, output, Pipeline(model, prompts, examples, retries=retries),
+                      workers, config=config, resume=resume)
     finally:
         backend.close()
     lessons = collect_lessons(samples, previous)
     write_json(output / "lessons.json", lessons)
     if args.command == "seed":
-        bundle = freeze(samples, args.few_shot, lessons=lessons)
+        bundle = freeze(samples, pick(args, "few_shot", pipeline_settings["few_shot"]), lessons=lessons)
         write_json(output / "prompt_bundle.json", bundle)
         print(f"Frozen examples per stage: {len(bundle['examples']['metadata'])}")
     completed = sum(STAGES[-1] in sample.records for sample in samples)
@@ -160,11 +205,13 @@ def annotate(args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        settings = load_settings(args.config)
         if args.command == "validate":
-            counts = validate_output(inside_project(args.run))
+            output = output_path(args.run, settings["pipeline"]["output_root"])
+            counts = validate_output(output)
             print(json.dumps({"structurally_valid": True, "rows": counts}, ensure_ascii=False))
             return 0
-        return annotate(args)
+        return annotate(args, settings)
     except (Invalid, Fatal, ImportError, OSError, UnicodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

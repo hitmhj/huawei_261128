@@ -2,10 +2,10 @@
 from collections import Counter
 from hashlib import sha256
 
-from .prompts import ADVICE, PROMPTS
-from .schema import STAGES, keys, parse_json, require, sample_id, string
+from .prompts import ADVICE, LESSON_HEADER, PROMPTS
+from .schema import SCORING, STAGES, keys, parse_json, require, sample_id, string
 
-BUNDLE_VERSION = 6
+BUNDLE_VERSION = 7
 
 
 def choose(samples, count):
@@ -34,7 +34,7 @@ def demonstrations(s):
     props = s.data("propositions")
     extras = s.data("additional_info")
     strip = lambda data, *fields: {k: v for k, v in data.items() if k not in fields}
-    candidate = next((p for p in props if "Core" in p["tags"]), props[0])
+    candidate = next((p for p in props if p["summary_required"]), props[0])
     mid = candidate["macro_id"]
     block = next(b for b in blocks if b["macro_id"] == mid)
     return {
@@ -69,7 +69,7 @@ def apply_lessons(lessons):
     for stage, counts in lessons["error_counts"].items():
         if counts:
             rules = sorted(counts, key=lambda code: (-counts[code], code))
-            advice = ["", "从种子或生产质检中归纳的纠错规则：", *(f"- {ADVICE[code]}" for code in rules)]
+            advice = ["", LESSON_HEADER, *(f"- {ADVICE[code]}" for code in rules)]
             prompts[stage] += chr(10).join(advice)
     return prompts
 
@@ -105,13 +105,14 @@ def freeze(samples, count, *, lessons=None):
         for stage, (inp, output) in demonstrations(s).items():
             examples[stage].append({"sample_id": s.sid, "input": inp, "output": output})
     return {"version": BUNDLE_VERSION, "prompts": prompts, "examples": examples,
-            "error_counts": error_counts}
+            "error_counts": error_counts, "scoring": SCORING}
 
 
 def load_bundle(path):
     raw = path.read_bytes()
     bundle = parse_json(raw.decode("utf-8"))
-    keys(bundle, {"version", "prompts", "examples", "error_counts"})
+    keys(bundle, {"version", "prompts", "examples", "error_counts", "scoring"})
+    require(bundle["scoring"] == SCORING, "bundle", "prompt bundle scoring rubric differs from configs/scoring.json")
     require(type(bundle["version"]) is int and bundle["version"] == BUNDLE_VERSION,
             "bundle", "unsupported prompt bundle version; run seed with the current evidence gate")
     keys(bundle["prompts"], set(PROMPTS))

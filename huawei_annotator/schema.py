@@ -3,33 +3,19 @@ import json
 import re
 from pathlib import PurePosixPath
 
-DOMAINS = {
-    "Scene/Sign_Notice": "路牌、标语、公告",
-    "Scene/Menu_Retail": "菜单、包装、零售海报",
-    "Scene/UI_Screenshot": "界面截图、社交贴、弹窗",
-    "Document/Manual_Guide": "说明书、指南、注意事项",
-    "Document/News_Article": "报刊、杂志、多栏长文",
-    "Document/Legal_Official": "合同、证件、公文",
-    "Table/Financial_Report": "财报、预算、汇率税率表",
-    "Table/Spec_Compare": "参数对比、课程时刻表",
-    "Table/Receipt_Form": "发票、小票、单据表单",
-    "Chart/Bar_Line": "柱状、折线、面积图",
-    "Chart/Pie_Proportion": "饼图、环形、堆叠占比图",
-    "Chart/Complex_Plot": "散点、热力、雷达、双轴混合图",
-    "Infographic/Flow_Arch": "流程图、架构图、时间轴",
-    "Infographic/Poster_Summary": "科普长图、商业信息图、混排海报",
-    "Academic/Formula_Theorem": "含公式或定理的论文教材截图",
-    "Academic/STEM_Diagram": "电路、生物医学、化学结构、地图",
-}
-WEIGHTS = {"Core", "Detail"}
-STRICT = {"Strict_Num", "Strict_Unit", "Strict_Neg_Logic", "Strict_Entity"}
+from .config import load_control
+
+DOMAINS = load_control("taxonomy")["domains"]
+SCORING = load_control("scoring")
+STRICT = set(SCORING["red_line_tags"])
 STAGES = ("metadata", "macro_blocks", "propositions", "additional_info")
 MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
          ".gif": "image/gif", ".webp": "image/webp"}
 FIELDS = {
     "metadata": {"sample_id", "lang", "domain"},
     "macro_blocks": {"sample_id", "macro_id", "src", "tgt", "ps"},
-    "propositions": {"sample_id", "macro_id", "pros_id", "src", "tgt", "tags"},
+    "propositions": {"sample_id", "macro_id", "pros_id", "src", "tgt",
+                     "summary_required", "interp_score", "tags"},
     "additional_info": {"sample_id", "macro_id", "pros_id", "add_id", "output"},
 }
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
@@ -123,11 +109,15 @@ def validate_row(stage, row):
         identifier(row["pros_id"], "pros_id", "P")
         for field in ("src", "tgt"):
             string(row[field], field)
+        require(type(row["summary_required"]) is bool, "scoring",
+                "summary_required must be a boolean")
+        low, high = SCORING["interp_score"]["range"]
+        require(type(row["interp_score"]) is int and low <= row["interp_score"] <= high,
+                "scoring", "interp_score must be an integer from 1 to 5")
         tags = row["tags"]
         require(isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
-                and len(set(tags)) == len(tags) and len(set(tags) & WEIGHTS) == 1
-                and set(tags) <= WEIGHTS | STRICT,
-                "tags", "provide exactly one weight and zero or more distinct red-line tags")
+                and len(set(tags)) == len(tags) and set(tags) <= STRICT,
+                "tags", "tags must contain only distinct red-line tags")
     else:
         identifier(row["add_id"], "add_id", "A")
         if row["pros_id"] not in (None, ""):

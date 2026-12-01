@@ -8,7 +8,7 @@ META = {"sample_id": SID, "lang": {"src": ["fr", "zh-Hant"], "tgt": "zh"},
         "domain": "Chart/Bar_Line"}
 MACRO = {"sample_id": SID, "macro_id": "M1", "src": "", "tgt": "", "ps": "两条曲线相交。"}
 PROP = {"sample_id": SID, "macro_id": "M1", "pros_id": "P1", "src": "Two curves cross.",
-        "tgt": "两条曲线相交。", "tags": ["Core"]}
+        "tgt": "两条曲线相交。", "summary_required": True, "interp_score": 4, "tags": []}
 ADD = {"sample_id": SID, "macro_id": "M1", "pros_id": None, "add_id": "A1", "output": "图外术语定义。"}
 
 
@@ -27,10 +27,17 @@ class SchemaTests(unittest.TestCase):
                 parse_json(text)
         self.assertEqual(parse_json('{"x":"中文"}'), {"x": "中文"})
 
-    def test_lang_and_tags(self):
-        for tags in (["Core", "Detail"], ["Detail", "Detail"], ["Core", "wrong"], ["Strict_Num"], ["Core", {}]):
-            with self.assertRaisesRegex(Invalid, "exactly one weight"):
+    def test_scoring_and_tags(self):
+        validate_row("propositions", PROP)
+        for tags in (["Core"], ["Detail"], ["Strict_Num", "Strict_Num"], ["wrong"], [{}]):
+            with self.subTest(tags=tags), self.assertRaisesRegex(Invalid, "red-line"):
                 validate_row("propositions", {**PROP, "tags": tags})
+        for value in (1, "true", None):
+            with self.subTest(summary_required=value), self.assertRaisesRegex(Invalid, "summary_required"):
+                validate_row("propositions", {**PROP, "summary_required": value})
+        for value in (True, 0, 6, 4.0, "4"):
+            with self.subTest(interp_score=value), self.assertRaisesRegex(Invalid, "interp_score"):
+                validate_row("propositions", {**PROP, "interp_score": value})
         for src in (["EN", "en"], ["und", "fr"], [], ["English"]):
             with self.assertRaises(Invalid):
                 validate_row("metadata", {**META, "lang": {"src": src, "tgt": "zh"}})

@@ -11,13 +11,9 @@
 set -eo pipefail
 umask 027
 cd -- "${SLURM_SUBMIT_DIR:?submit from the project directory}"
-if [[ ! -f huawei_annotator/__main__.py || ! -d logs ]]; then
-  printf '%s\n' 'Submit from the project root with a logs/ directory.' >&2
-  exit 2
-fi
-conda_root=${CONDA_ROOT:-"$HOME/miniconda3"}
-source "$conda_root/etc/profile.d/conda.sh"
-conda activate "${ANNOTATION_CONDA_ENV:-$conda_root/envs/DL}"
+[[ $(pwd -P) == /home/huijma/projects/huawei_261128 ]]
+source /home/huijma/miniconda3/etc/profile.d/conda.sh
+conda activate "${HUAWEI_CONDA_ENV:-/home/huijma/miniconda3/envs/DL}"
 set -u
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 printf 'SLURM job ID: %s\nHostname: %s\nStart time: %s\nWorking directory: %s\nCUDA_VISIBLE_DEVICES: %s\n' \

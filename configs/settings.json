@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "pipeline": {
+    "image_dir": "images",
+    "output_root": "output",
+    "run_name": "evolve_01",
+    "prompt_bundle": null,
+    "lessons": null,
+    "workers": 4,
+    "max_retries": 2,
+    "resume": true,
+    "seed": 261128,
+    "sample_size": 2,
+    "few_shot": 3,
+    "max_rounds": 3,
+    "min_pass_rate": 1.0,
+    "max_requests": 96,
+    "production_max_requests": 10000
+  },
+  "slurm": {
+    "conda_env": "/home/huijma/miniconda3/envs/DL",
+    "partition": "compute",
+    "cpus": 2,
+    "memory": "4G",
+    "time": "02:00:00"
+  },
+  "api": {
+    "provider": "openai_compatible",
+    "base_url": "https://api.deepseek.com",
+    "endpoint": "/chat/completions",
+    "model": "deepseek-flash",
+    "judge_model": "deepseek-flash",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "api_key_file": ".secrets/deepseek_api_key",
+    "timeout_seconds": 120.0,
+    "max_tokens": 16384,
+    "max_image_bytes": 5000000,
+    "image_detail": "high",
+    "response_format": {"type": "json_object"},
+    "extra_body": {"thinking": {"type": "disabled"}},
+    "headers": {}
+  }
+}

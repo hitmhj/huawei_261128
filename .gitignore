@@ -3,8 +3,8 @@ __pycache__/
 /images/
 /logs/
 /outputs/
+/output/
+/pilot_inputs/
+/.tools/
 /tests/.offline-*/
 /.secrets/
-/pilot_inputs/
-/.env
-/.env.*
