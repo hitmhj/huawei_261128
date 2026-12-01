@@ -1,7 +1,8 @@
 """Stage barriers, hard gates, and targeted regeneration."""
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from datetime import datetime
 import os
 from pathlib import Path
 import random
@@ -382,16 +383,25 @@ class Pipeline:
         return s
 
 
-def ordered(pool, function, items, limit):
-    """Submit a bounded window, but publish in input order."""
-    pending = deque()
+def completed(pool, function, items, limit):
+    """Submit a bounded window and yield results as they finish."""
+    pending = set()
+    iterator = iter(items)
+    sentinel = object()
     try:
-        for item in items:
-            if len(pending) == limit:
-                yield pending.popleft().result()
-            pending.append(pool.submit(function, item))
+        for _ in range(limit):
+            item = next(iterator, sentinel)
+            if item is sentinel:
+                break
+            pending.add(pool.submit(function, item))
         while pending:
-            yield pending.popleft().result()
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                pending.remove(future)
+                yield future.result()
+                item = next(iterator, sentinel)
+                if item is not sentinel:
+                    pending.add(pool.submit(function, item))
     finally:
         for future in pending:
             future.cancel()
@@ -416,26 +426,55 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
             samples.append(Sample(path, sample_id=sid))
     require(reuse.keys() <= {s.sid for s in samples}, "reuse", "reused sample is not in this run")
     counts = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with (output / "progress.log").open("a", encoding="utf-8", buffering=1) as progress_log, \
+            ThreadPoolExecutor(max_workers=workers) as pool:
+        def emit(message):
+            stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+            line = f"{stamp} {message}"
+            progress(line)
+            progress_log.write(line + "\n")
+            progress_log.flush()
+
+        emit(f"RUN START | output={output} | images={image_root} | samples={len(samples)} "
+             f"| workers={workers} | model={config.get('api', {}).get('model', 'unknown')}")
         for stage in STAGES:
-            progress(f"{stage}: starting ({len(samples)} selected samples)")
+            stage_started = time.monotonic()
+            emit(f"STAGE {stage} START | total={len(samples)} | workers={workers}")
             stage_events = []
+            outcomes = Counter()
+            resolved = 0
 
             def apply(s):
+                started = time.monotonic()
                 event_start, diagnostic_start = len(s.events), len(s.macro_diagnostics)
                 if s.sid in reuse:
                     store.save(stage, s, config, [], [])
-                    return s, event_start
+                    return s, event_start, "reused", "", time.monotonic() - started
                 if store.restore(stage, s, config):
-                    return s, event_start
+                    if stage in s.records:
+                        return s, event_start, "resumed", "", time.monotonic() - started
+                    code = s.events[-1]["code"] if s.events else "checkpoint"
+                    return s, event_start, "skipped", code, time.monotonic() - started
                 try:
                     result = pipeline.apply(stage, s)
                 finally:
                     store.save(stage, s, config, s.events[event_start:],
                                s.macro_diagnostics[diagnostic_start:])
-                return result, event_start
+                if stage in s.records:
+                    status, code = "accepted", ""
+                elif s.events:
+                    status, code = s.events[-1]["status"], s.events[-1]["code"]
+                else:
+                    status, code = "failed", "unknown"
+                return result, event_start, status, code, time.monotonic() - started
 
-            for s, start in ordered(pool, apply, samples, 2 * workers):
+            for s, start, status, code, elapsed in completed(
+                    pool, apply, samples, max(workers, 2 * workers)):
+                resolved += 1
+                outcomes[status] += 1
+                suffix = f" | code={code}" if code else ""
+                emit(f"STAGE {stage} PROGRESS {resolved}/{len(samples)} "
+                     f"| status={status} | sample={s.sid} | elapsed={elapsed:.2f}s{suffix}")
                 append_jsonl(output / "events.jsonl", s.events[start:])
                 stage_events.extend(s.events[start:])
                 if s.macro_diagnostics:
@@ -444,13 +483,24 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
             write_jsonl(output / f"{stage}.jsonl", (row for s in samples for row in s.records.get(stage, ())))
             stats = Counter(e["status"] for e in stage_events)
             counts[stage] = {"accepted": sum(stage in s.records for s in samples),
-                             "failed": stats["failed"], "blocked": stats["blocked"]}
-            progress(f"{stage}: {counts[stage]}")
+                             "failed": stats["failed"], "blocked": stats["blocked"],
+                             "reused": outcomes["reused"], "resumed": outcomes["resumed"],
+                             "skipped": outcomes["skipped"]}
+            emit(f"STAGE {stage} END | elapsed={time.monotonic() - stage_started:.2f}s "
+                 f"| accepted={counts[stage]['accepted']} | failed={counts[stage]['failed']} "
+                 f"| blocked={counts[stage]['blocked']} | reused={counts[stage]['reused']} "
+                 f"| resumed={counts[stage]['resumed']} | skipped={counts[stage]['skipped']}")
     tables = {stage: [row for s in samples for row in s.records.get(stage, ())] for stage in STAGES}
     validate_links(tables)
     write_jsonl(output / "failures.jsonl", (e for s in samples for e in s.events
                                              if e["status"] in {"failed", "blocked"}))
     write_json(output / "summary.json", {"selected": len(samples), "stages": counts,
                                          "completed": counts[STAGES[-1]]["accepted"]})
-    build_viewer(output, image_root=image_root, context=context)
+    viewer = build_viewer(output, image_root=image_root, context=context)
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    final_line = (f"{stamp} RUN COMPLETE | completed={counts[STAGES[-1]]['accepted']}/{len(samples)} "
+                  f"| viewer={viewer}")
+    progress(final_line)
+    with (output / "progress.log").open("a", encoding="utf-8") as stream:
+        stream.write(final_line + "\n")
     return samples

@@ -212,6 +212,7 @@ output/RUN_NAME/
 ├── run_context.json
 ├── viewer.html
 ├── viewer_manifest.json
+├── progress.log
 ├── checkpoints/
 └── production/
 ```
@@ -236,6 +237,15 @@ bash scripts/run.sh \
   --run output/evolve_01/production \
   --images /new/path/to/images
 ```
+
+启动后终端会实时显示每张图片的进度，例如：
+
+```text
+STAGE metadata PROGRESS 12/120 | status=accepted | sample=scene/menu_01.jpg | elapsed=8.42s
+STAGE metadata PROGRESS 13/120 | status=failed | sample=document/report_03.png | elapsed=3.17s | code=truncated
+```
+
+相同内容会写入 `output/RUN_NAME/progress.log`。阶段结束时的汇总包含 accepted、failed、blocked、reused、resumed、skipped 数量；结构事件仍保存在 `events.jsonl`。
 
 ## 8. 断点续跑
 

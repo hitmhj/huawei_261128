@@ -27,4 +27,4 @@ case "$MODE" in
   evolve|seed|produce|validate|viewer) ;;
   *) printf 'Invalid mode: %s\n' "$MODE" >&2; exit 2 ;;
 esac
-exec python3 -B -m huawei_annotator --config "$CONFIG" "$MODE" "${ARGS[@]}"
+exec python3 -u -B -m huawei_annotator --config "$CONFIG" "$MODE" "${ARGS[@]}"

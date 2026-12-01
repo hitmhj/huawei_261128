@@ -147,6 +147,39 @@ output/pilot_01/viewer.html
 output/pilot_01/prompt_bundle.json
 ```
 
+启动后终端会实时显示当前阶段、完成数量、样本相对路径、状态和耗时。例如：
+
+```text
+STAGE metadata PROGRESS 1/12 | status=accepted | sample=scene/menu_01.jpg | elapsed=6.18s
+STAGE metadata PROGRESS 2/12 | status=failed | sample=document/report_02.png | elapsed=2.75s | code=truncated
+STAGE metadata END | elapsed=21.44s | accepted=11 | failed=1 | blocked=0 | reused=0 | resumed=0 | skipped=0
+```
+
+状态含义：
+
+| 状态 | 含义 |
+| --- | --- |
+| `accepted` | 新生成并通过当前阶段门禁 |
+| `failed` | 当前阶段请求或校验失败 |
+| `blocked` | 前序阶段没有通过 |
+| `resumed` | 从检查点恢复了已完成阶段 |
+| `reused` | 复用了已通过的小批结果 |
+| `skipped` | 终止性失败，本次不再请求 |
+
+终端日志同时写入 `output/pilot_01/progress.log`，可以持续观察：
+
+```bash
+tail -f output/pilot_01/progress.log
+```
+
+逐事件错误和返工原因在：
+
+```text
+output/pilot_01/events.jsonl
+output/pilot_01/failures.jsonl
+output/pilot_01/macro_diagnostics.jsonl
+```
+
 ## 7. 人工检查试标注
 
 查看数量：

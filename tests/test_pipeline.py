@@ -132,6 +132,12 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(rows[0]["sample_id"], "scene/nested.png")
         self.assertTrue((target / "viewer.html").is_file())
         self.assertIn("scene/nested.png", (target / "viewer.html").read_text(encoding="utf-8"))
+        progress = (target / "progress.log").read_text(encoding="utf-8")
+        self.assertIn("RUN START", progress)
+        self.assertIn("STAGE metadata PROGRESS 1/1", progress)
+        self.assertIn("status=accepted", progress)
+        self.assertIn("sample=scene/nested.png", progress)
+        self.assertIn("RUN COMPLETE", progress)
         reuse_model = FakeModel()
         reused = run([image], self.root / "nested_run_reuse",
                      Pipeline(reuse_model, PROMPTS, {}, retries=1), workers=1,
