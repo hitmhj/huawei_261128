@@ -17,31 +17,12 @@
     "max_requests": 96,
     "production_max_requests": 10000
   },
-  "slurm": {
-    "scheduler": "slurm",
-    "conda_env": "/home/huijma/miniconda3/envs/DL",
-    "conda_sh": "/home/huijma/miniconda3/etc/profile.d/conda.sh",
-    "partition": "compute",
-    "cpus": 2,
-    "memory": "4G",
-    "time": "02:00:00"
-  },
   "api": {
-    "provider": "hm_aigc",
-    "base_url": "https://api.deepseek.com",
-    "endpoint": "/chat/completions",
-    "model": "gpt-5.6-sol",
-    "judge_model": "gpt-5.6-sol",
-    "api_key_env": "DEEPSEEK_API_KEY",
-    "api_key_file": ".secrets/deepseek_api_key",
+    "model": "gpt-6.1-sol",
+    "judge_model": "gpt-6.1-sol",
     "model_agent": "yibu",
     "sub_account_name": "",
-    "timeout_seconds": 300.0,
-    "max_tokens": 16384,
-    "max_image_bytes": 5000000,
-    "image_detail": "high",
-    "response_format": null,
-    "extra_body": {},
-    "headers": {}
+    "timeout_seconds": 300,
+    "max_image_bytes": 5000000
   }
 }

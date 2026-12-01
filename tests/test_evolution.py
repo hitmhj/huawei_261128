@@ -172,7 +172,7 @@ class EvolutionTests(unittest.TestCase):
         out = PROJECT / "output" / "tests" / self.root.name / "cli"
         args = ["evolve", "--allow-api", "--images", str(self.images),
                 "--out", str(out), "--production-max-requests", "40", "--max-requests", "40", "--workers", "1"]
-        with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
+        with patch(
             "huawei_annotator.__main__.APIClient", return_value=model,
         ), patch("sys.stderr"), patch("builtins.print"):
             self.assertEqual(main(args), 0)

@@ -7,4 +7,3 @@ __pycache__/
 /pilot_inputs/
 /.tools/
 /tests/.offline-*/
-/.secrets/

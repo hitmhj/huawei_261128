@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from .checkpoints import write_json
-from .schema import STAGES, Invalid, keys, parse_json, require
+from .schema import STAGES, Invalid, parse_json, require
 
 STAGE_LABELS = {
     "metadata": "元数据",
@@ -36,7 +36,7 @@ def make_context(prompts, api):
             "prompts": [{"name": name, "text": prompts[name]} for name in STAGE_PROMPTS[stage]],
         }
     return {"version": 1, "stages": stages,
-            "api": {"provider": api.get("provider"), "model": model,
+            "api": {"provider": "hm_aigc", "model": model,
                     "judge_model": judge, "model_agent": api.get("model_agent")}}
 
 

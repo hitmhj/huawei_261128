@@ -233,7 +233,7 @@ class OfflinePipelineTests(unittest.TestCase):
         argv = ["seed", "--images", str(self.images),
                 "--out", str(output), "--lessons", str(previous), "--allow-api", "--workers", "1",
                 "--sample-size", "12"]
-        with patch.dict("os.environ", {"SLURM_JOB_ID": "offline"}), patch(
+        with patch(
             "huawei_annotator.__main__.APIClient", return_value=RejectAll(),
         ) as constructor, patch("sys.stderr"), patch("builtins.print"):
             self.assertEqual(main(argv), 1)

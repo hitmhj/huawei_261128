@@ -35,15 +35,15 @@ class ViewerTests(unittest.TestCase):
             "interp_score": 4, "tags": ["Strict_Num", "Strict_Unit"],
         }])
         write_jsonl(output / "additional_info.jsonl", [])
-        api = {"provider": "hm_aigc", "model": "gpt-5.6-sol",
-               "judge_model": "gpt-5.6-judge", "model_agent": "yibu"}
+        api = {"provider": "hm_aigc", "model": "gpt-6.1-sol",
+               "judge_model": "gpt-6.1-judge", "model_agent": "yibu"}
         path = build_viewer(output, image_root=images, context=make_context(PROMPTS, api))
         html = path.read_text(encoding="utf-8")
         self.assertTrue(html.startswith("<!doctype html>"))
         self.assertNotIn("__VIEWER_DATA__", html)
         self.assertIn(sid, html)
-        self.assertIn("gpt-5.6-sol", html)
-        self.assertIn("gpt-5.6-judge", html)
+        self.assertIn("gpt-6.1-sol", html)
+        self.assertIn("gpt-6.1-judge", html)
         self.assertIn("摘要必保", html)
         self.assertIn("Strict_Num", html)
         self.assertTrue((output / "viewer_manifest.json").is_file())
@@ -69,8 +69,8 @@ class ViewerTests(unittest.TestCase):
             "sample_id": sid, "lang": {"src": ["en"], "tgt": "zh"},
             "domain": "Scene/UI_Screenshot",
         }])
-        api = {"provider": "hm_aigc", "model": "gpt-5.6-sol",
-               "judge_model": "gpt-5.6-sol", "model_agent": "yibu"}
+        api = {"provider": "hm_aigc", "model": "gpt-6.1-sol",
+               "judge_model": "gpt-6.1-sol", "model_agent": "yibu"}
         write_json(output / "run_context.json", make_context(PROMPTS, api))
         with patch("builtins.print"):
             self.assertEqual(main(["viewer", "--run", str(output)]), 0)

@@ -21,10 +21,8 @@ from .schema import Invalid, STAGES, keys, parse_json, require, validate_links
 PIPELINE_KEYS = {"image_dir", "output_root", "run_name", "prompt_bundle", "lessons", "workers",
                  "max_retries", "resume", "seed", "sample_size", "few_shot", "max_rounds",
                  "min_pass_rate", "max_requests", "production_max_requests"}
-API_KEYS = {"provider", "base_url", "endpoint", "model", "judge_model", "model_agent",
-            "sub_account_name", "api_key_env", "api_key_file",
-            "timeout_seconds", "max_tokens", "max_image_bytes", "image_detail", "response_format",
-            "extra_body", "headers"}
+API_KEYS = {"model", "judge_model", "model_agent", "sub_account_name",
+            "timeout_seconds", "max_image_bytes"}
 
 
 def bounded(lo, hi):
@@ -55,7 +53,6 @@ def parser():
         worker.add_argument("--out", help="run name or directory under the configured output root")
         worker.add_argument("--workers", type=bounded(1, 64))
         worker.add_argument("--max-retries", type=bounded(0, 8))
-        worker.add_argument("--max-tokens", type=bounded(256, 128000))
         worker.add_argument("--model")
         worker.add_argument("--judge-model")
         worker.add_argument("--max-requests", type=bounded(1, 1_000_000))
@@ -93,10 +90,7 @@ def load_settings(value):
     path = inside_project(value)
     require(path.parent == CONFIG_DIR, "path", "settings must be stored directly in configs/")
     settings = parse_json(path.read_text(encoding="utf-8"))
-    keys(settings, {"version", "pipeline", "slurm", "api"})
-    keys(settings["slurm"], {"scheduler", "conda_env", "conda_sh", "partition", "cpus", "memory", "time"})
-    require(settings["slurm"]["scheduler"] in {"slurm", "direct"}, "config",
-            "slurm.scheduler must be slurm or direct")
+    keys(settings, {"version", "pipeline", "api"})
     require(settings["version"] == 1, "config", "unsupported settings version")
     keys(settings["pipeline"], PIPELINE_KEYS)
     keys(settings["api"], API_KEYS)
@@ -135,9 +129,6 @@ def pick(args, name, configured):
 
 def annotate(args, settings):
     require(args.allow_api, "authorization", "pass --allow-api only after approving data sharing and API charges")
-    if settings["slurm"]["scheduler"] == "slurm":
-        require(bool(os.environ.get("SLURM_JOB_ID")), "slurm",
-                "scheduler=slurm requires an approved Slurm allocation")
     pipeline_settings, api = settings["pipeline"], deepcopy(settings["api"])
     images = inside_project(pick(args, "images", pipeline_settings["image_dir"]))
     output = output_path(pick(args, "out", pipeline_settings["run_name"]), pipeline_settings["output_root"])
@@ -149,17 +140,15 @@ def annotate(args, settings):
     require(type(retries) is int and 0 <= retries <= 8, "config", "max_retries must be from 0 to 8")
     api["model"] = pick(args, "model", api["model"])
     api["judge_model"] = pick(args, "judge_model", api["judge_model"])
-    api["max_tokens"] = pick(args, "max_tokens", api["max_tokens"])
     max_requests = pick(args, "max_requests", pipeline_settings["max_requests"])
     controls = {name: load_control(name)["version"] for name in ("taxonomy", "scoring", "prompts")}
     digests = {name: sha256((CONFIG_DIR / f"{name}.json").read_bytes()).hexdigest() for name in controls}
     config = {"command": args.command, "images": images.relative_to(PROJECT).as_posix(),
               "workers": workers, "max_retries": retries, "max_requests": max_requests,
-              "api": {"provider": api["provider"], "base_url": api["base_url"], "model": api["model"],
-                      "judge_model": api["judge_model"], "model_agent": api["model_agent"],
-                      "max_tokens": api["max_tokens"]},
+              "api": {"model": api["model"], "judge_model": api["judge_model"],
+                      "model_agent": api["model_agent"]},
               "api_settings_sha256": fingerprint({key: value for key, value in api.items() if key not in {
-                  "sub_account_name", "api_key_env", "api_key_file", "timeout_seconds", "headers"}}),
+                  "sub_account_name", "timeout_seconds"}}),
               "bundle_schema_version": BUNDLE_VERSION,
               "control_versions": controls, "control_sha256": digests}
     examples, previous, evolution_settings = {}, None, None
