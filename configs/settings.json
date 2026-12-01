@@ -18,7 +18,9 @@
     "production_max_requests": 10000
   },
   "slurm": {
+    "scheduler": "slurm",
     "conda_env": "/home/huijma/miniconda3/envs/DL",
+    "conda_sh": "/home/huijma/miniconda3/etc/profile.d/conda.sh",
     "partition": "compute",
     "cpus": 2,
     "memory": "4G",

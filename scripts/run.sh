@@ -34,7 +34,6 @@ while (($#)); do
   esac
 done
 case "$MODE" in evolve|seed|produce|validate|viewer) ;; *) printf 'Invalid mode: %s\n' "$MODE" >&2; exit 2 ;; esac
-PYTHON=/home/huijma/miniconda3/envs/DL/bin/python
 mapfile -t CONTROL < <(python3 - "$CONFIG" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as stream:
@@ -45,6 +44,8 @@ print(s["partition"])
 print(s["cpus"])
 print(s["memory"])
 print(s["time"])
+print(s["scheduler"])
+print(s["conda_sh"])
 PY
 )
 PYTHON=${CONTROL[0]}/bin/python
@@ -52,14 +53,14 @@ if [[ $MODE == validate || $MODE == viewer ]]; then
   [[ -n $OUT ]] || { printf '%s\n' "$MODE requires --out output/RUN_NAME" >&2; exit 2; }
   CMD=("$PYTHON" -B -m huawei_annotator --config "$CONFIG" "$MODE" --run "$OUT")
   [[ $MODE != viewer || -z $IMAGES ]] || CMD+=(--images "$IMAGES")
-elif [[ -n ${SLURM_JOB_ID:-} ]]; then
+elif [[ ${CONTROL[5]} == direct || -n ${SLURM_JOB_ID:-} ]]; then
   CMD=("$PYTHON" -B -m huawei_annotator --config "$CONFIG" "$MODE")
   [[ -z $IMAGES ]] || CMD+=(--images "$IMAGES")
   [[ -z $OUT ]] || CMD+=(--out "$OUT")
   CMD+=("${EXTRA[@]}")
 else
   CMD=(sbatch --partition="${CONTROL[1]}" --cpus-per-task="${CONTROL[2]}" --mem="${CONTROL[3]}" --time="${CONTROL[4]}"
-       --export="ALL,HUAWEI_CONDA_ENV=${CONTROL[0]}" scripts/annotate.sbatch
+       --export="ALL,HUAWEI_CONDA_ENV=${CONTROL[0]},HUAWEI_CONDA_SH=${CONTROL[6]}" scripts/annotate.sbatch
        --config "$CONFIG" "$MODE")
   [[ -z $IMAGES ]] || CMD+=(--images "$IMAGES")
   [[ -z $OUT ]] || CMD+=(--out "$OUT")

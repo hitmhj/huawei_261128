@@ -94,7 +94,9 @@ def load_settings(value):
     require(path.parent == CONFIG_DIR, "path", "settings must be stored directly in configs/")
     settings = parse_json(path.read_text(encoding="utf-8"))
     keys(settings, {"version", "pipeline", "slurm", "api"})
-    keys(settings["slurm"], {"conda_env", "partition", "cpus", "memory", "time"})
+    keys(settings["slurm"], {"scheduler", "conda_env", "conda_sh", "partition", "cpus", "memory", "time"})
+    require(settings["slurm"]["scheduler"] in {"slurm", "direct"}, "config",
+            "slurm.scheduler must be slurm or direct")
     require(settings["version"] == 1, "config", "unsupported settings version")
     keys(settings["pipeline"], PIPELINE_KEYS)
     keys(settings["api"], API_KEYS)
@@ -133,7 +135,9 @@ def pick(args, name, configured):
 
 def annotate(args, settings):
     require(args.allow_api, "authorization", "pass --allow-api only after approving data sharing and API charges")
-    require(bool(os.environ.get("SLURM_JOB_ID")), "slurm", "run annotation within an approved Slurm job")
+    if settings["slurm"]["scheduler"] == "slurm":
+        require(bool(os.environ.get("SLURM_JOB_ID")), "slurm",
+                "scheduler=slurm requires an approved Slurm allocation")
     pipeline_settings, api = settings["pipeline"], deepcopy(settings["api"])
     images = inside_project(pick(args, "images", pipeline_settings["image_dir"]))
     output = output_path(pick(args, "out", pipeline_settings["run_name"]), pipeline_settings["output_root"])

@@ -1,13 +1,13 @@
 # Huawei Multimodal Annotation Pipeline
 
-多语种图片到中文的四阶段自动标注管线，运行于 SCIR HPC + Slurm。项目提供元数据标注、粗块双语底稿、原子命题与评分、额外信息、模型质检、Prompt 小批迭代、Few-shot 固化、并发处理和断点续跑。
+多语种图片到中文的四阶段自动标注管线，可在任意 Linux 环境中直接运行，也可通过 Slurm 提交。项目提供元数据标注、粗块双语底稿、原子命题与评分、额外信息、模型质检、Prompt 小批迭代、Few-shot 固化、并发处理和断点续跑。
 
 - GitHub：`https://github.com/hitmhj/huawei_261128`
-- HPC 项目目录：`/home/huijma/projects/huawei_261128`
+- 推荐 Linux 目录：`~/projects/huawei_261128`
 - 统一启动入口：`scripts/run.sh`
 - 当前 Prompt 包版本：V7
 - 当前断点格式版本：V1
-- 真实模型任务：只能在经批准的 Slurm 作业中运行
+- 调度方式：`scheduler=slurm` 自动提交 Slurm；`scheduler=direct` 在普通 Linux 直接运行
 
 本文既是用法教程，也是后续维护项目的交接说明。日常修改通常只涉及 `configs/`；修改代码前请先阅读“文件职责”和“处理流程”。
 
@@ -56,32 +56,55 @@
 - `min_pass_rate` 是通过自动流程的样本比例，不是人工准确率。
 - `additional_info` 由模型补充，不表示调用过检索，也不天然具有外部事实可靠性。
 - 评分量表中的三个评估方面用于形成一个 `interp_score`，不是三个独立输出分数。
-- 默认 API 实现是公司 `hm_aigc` 封装；需在 HPC 环境中提供 `hmwrangler`/`hmwrangler_init`。
+- 默认 API 实现是公司 `hm_aigc` 封装；运行环境中需提供 `hmwrangler`/`hmwrangler_init`。
 
 ## 2. 五分钟启动教程
 
 ### 2.1 获取代码
 
+在目标 Linux 机器上克隆到任意目录：
+
 ```bash
-cd /home/huijma/projects
+mkdir -p ~/projects
+cd ~/projects
 git clone https://github.com/hitmhj/huawei_261128.git
-cd /home/huijma/projects/huawei_261128
+cd huawei_261128
 git status --short
 ```
 
-本项目的 Slurm 脚本会检查上述绝对项目路径。如果使用其他目录，需要同步调整 `scripts/annotate.sbatch` 中的项目路径检查。
+脚本会根据自身位置推导项目根目录，不再要求固定安装路径。
 
-### 2.2 检查运行环境
+### 2.2 配置 Linux 运行环境
 
-默认使用已有 Conda 环境 `/home/huijma/miniconda3/envs/DL`，Python 3.10。离线管线主要使用 Python 标准库；默认 `hm_aigc` 还需要环境中提供 `hmwrangler` 和 `hmwrangler_init`。
+复制或激活目标 Linux 上的 Conda 环境，然后编辑 `configs/settings.json`：
+
+```json
+{
+  "slurm": {
+    "scheduler": "direct",
+    "conda_env": "/opt/conda/envs/huawei",
+    "conda_sh": "/opt/conda/etc/profile.d/conda.sh",
+    "partition": "compute",
+    "cpus": 2,
+    "memory": "4G",
+    "time": "02:00:00"
+  }
+}
+```
+
+- `scheduler=direct`：普通 Linux 服务器直接运行 Python，不要求 Slurm。
+- `scheduler=slurm`：`scripts/run.sh` 自动提交 `sbatch`；在计算节点内部则直接执行 Python。
+- `conda_env`：环境根目录，脚本执行 `<conda_env>/bin/python`。
+- `conda_sh`：Conda 初始化脚本，用于 Slurm 计算节点激活环境。
+
+检查：
 
 ```bash
-/home/huijma/miniconda3/envs/DL/bin/python -B -m huawei_annotator --help
+/opt/conda/envs/huawei/bin/python -B -m huawei_annotator --help
 bash -n scripts/run.sh scripts/annotate.sbatch
 ```
 
-如果环境位置不同，修改 `configs/settings.json` 的 `slurm.conda_env`。
-
+离线管线主要使用 Python 标准库；默认 `hm_aigc` 还需要环境中提供 `hmwrangler` 和 `hmwrangler_init`。
 ### 2.3 准备输入图片
 
 默认放在项目内 `images/`。目录可以任意嵌套，程序会递归查找所有图片，不会改动原目录结构。支持：
@@ -120,7 +143,7 @@ images/scene/menu/photo_01.jpg  →  scene/menu/photo_01.jpg
 
 `sub_account_name` 是 `hm_aigc.aigc_managed()` 的账号参数，写在统一配置文件中，不需要写进源码或命令行。`hmwrangler` 负责其内部鉴权；本项目不会把账号凭据、请求体或完整图片写入日志。
 
-当前 `DL` 环境尚未检测到 `hmwrangler`，需要由提供该模块的团队把它安装到同一个 Conda 环境，或按内部方式配置 `PYTHONPATH`。只有 `provider=hm_aigc` 时会延迟导入该模块，缺失时会给出明确错误。
+目标 Linux 环境需能导入 `hmwrangler`；可由提供模块的团队安装到该 Conda 环境，或按内部方式配置 `PYTHONPATH`。只有 `provider=hm_aigc` 时会延迟导入该模块，缺失时会给出明确错误。
 
 仍然兼容 `provider=openai_compatible`。该模式继续从 `api_key_env` 或受保护的 `api_key_file` 读取密钥，要求目录 `0700`、文件 `0600`。
 ### 2.5 先检查，再提交
@@ -130,7 +153,7 @@ bash scripts/run.sh --dry-run --mode evolve \
   --images images --out evolve_01 --allow-api
 ```
 
-确认输出中的 `sbatch` 参数、输入目录和运行目录后，去掉 `--dry-run`：
+确认调度方式、输入目录和运行目录后，去掉 `--dry-run`。`scheduler=slurm` 会显示 `sbatch`，`scheduler=direct` 会显示 Python 命令：
 
 ```bash
 bash scripts/run.sh --mode evolve \
@@ -142,6 +165,7 @@ bash scripts/run.sh --mode evolve \
 ### 2.6 查看任务和结果
 
 ```bash
+# scheduler=slurm 时查看队列；direct 模式无需此步
 squeue --me
 ls output/evolve_01
 cat output/evolve_01/evolution.json
@@ -444,9 +468,16 @@ JSONL 引用完整性检查 → 发布
 | `extra_body` | 服务特定请求参数 |
 | `headers` | 额外非私密 HTTP 头；认证仍由适配层处理 |
 
-### 8.3 `settings.json`：slurm
+### 8.3 `settings.json`：执行与 Slurm
 
-默认请求 `compute` 分区、1 个节点、2 CPU、4 GB、2 小时，无 GPU。`run.sh` 会读取这些值并覆盖 sbatch 默认参数。大规模任务应根据请求耗时和预算调整时间，不应在登录节点直接运行真实标注。
+| 参数 | 作用 |
+| --- | --- |
+| `scheduler` | `direct` 直接运行；`slurm` 自动提交 sbatch |
+| `conda_env` | Python 环境根目录 |
+| `conda_sh` | Conda 初始化脚本路径 |
+| `partition` / `cpus` / `memory` / `time` | Slurm 资源参数 |
+
+`direct` 模式会在当前 Linux 进程直接执行标注，页面和检查点功能相同。`slurm` 模式会读取分区、CPU、内存和时间覆盖 sbatch 参数；共享登录节点上应使用 Slurm，不要让真实批量任务长期占用登录节点。
 
 ## 9. 多线程与断点续跑
 
@@ -596,7 +627,7 @@ HTML 页面按样本和阶段展示原图、原文与译文、摘要二分类、
 图片仍保留在原目录。查看 HTML 时需要保持运行目录与图片根目录的相对位置；如果移动了图片，用以下方式指定新根目录：
 
 ```bash
-bash scripts/run.sh --mode viewer --images /home/huijma/projects/huawei_261128/images \
+bash scripts/run.sh --mode viewer --images "$PWD/images" \
   --out output/full_01
 ```
 
@@ -655,8 +686,8 @@ output/RUN_NAME/
 在项目根目录执行：
 
 ```bash
-/home/huijma/miniconda3/envs/DL/bin/python -B -m py_compile huawei_annotator/*.py
-/home/huijma/miniconda3/envs/DL/bin/python -B -m unittest discover -s tests -v
+python -B -m py_compile huawei_annotator/*.py
+python -B -m unittest discover -s tests -v
 bash -n scripts/run.sh scripts/annotate.sbatch
 bash scripts/run.sh --dry-run --mode evolve --images images --out check_only --allow-api
 ```
@@ -676,6 +707,10 @@ bash scripts/run.sh --dry-run --mode evolve --images images --out check_only --a
 提交代码前至少应满足：测试全部通过、Shell 语法通过、`git diff --check` 无空白错误、暂存区不包含图片/密钥/产物、README 命令与实际 CLI 一致。
 
 ## 14. 常见问题排查
+
+### `scheduler=slurm` 报找不到作业环境
+
+确认从项目根目录运行 `scripts/run.sh`，并检查 `conda_sh`、`conda_env` 路径在计算节点可见。普通 Linux 没有 Slurm 时把 `scheduler` 改为 `direct`。
 
 ### `run directory exists` 或 `configuration changed`
 

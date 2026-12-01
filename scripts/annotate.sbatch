@@ -10,10 +10,11 @@
 #SBATCH --error=logs/%x-%j.err
 set -eo pipefail
 umask 027
-cd -- "${SLURM_SUBMIT_DIR:?submit from the project directory}"
-[[ $(pwd -P) == /home/huijma/projects/huawei_261128 ]]
-source /home/huijma/miniconda3/etc/profile.d/conda.sh
-conda activate "${HUAWEI_CONDA_ENV:-/home/huijma/miniconda3/envs/DL}"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+PROJECT_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
+cd -- "$PROJECT_ROOT"
+source "${HUAWEI_CONDA_SH:?HUAWEI_CONDA_SH is not configured}"
+conda activate "${HUAWEI_CONDA_ENV:?HUAWEI_CONDA_ENV is not configured}"
 set -u
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 printf 'SLURM job ID: %s\nHostname: %s\nStart time: %s\nWorking directory: %s\nCUDA_VISIBLE_DEVICES: %s\n' \
