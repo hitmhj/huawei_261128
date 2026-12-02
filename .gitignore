@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
 /images/
+/image/*
+!/image/.gitkeep
+/configs/settings.local.json
 /logs/
 /outputs/
 /output/

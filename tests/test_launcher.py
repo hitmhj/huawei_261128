@@ -1,0 +1,92 @@
+from copy import deepcopy
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from huawei_annotator import launcher
+from huawei_annotator.config import load_control, PROJECT
+from huawei_annotator.schema import Invalid
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = deepcopy(load_control("settings"))
+        self.settings["api"]["sub_account_name"] = "offline-account"
+
+    def launch(self, answers, count=4, output_exists=False, result=0, bundle=None):
+        images = PROJECT / "image"
+        output = PROJECT / "output" / "launcher_test"
+        with patch.object(launcher, "load_settings", return_value=self.settings), \
+                patch.object(launcher, "sdk_available"), \
+                patch.object(launcher, "confirm_path", side_effect=[images, output, bundle]), \
+                patch.object(launcher, "discover", return_value=[images / f"{n}.png" for n in range(count)]), \
+                patch.object(Path, "exists", return_value=output_exists), \
+                patch.object(Path, "is_dir", return_value=True), \
+                patch("builtins.input", side_effect=answers), \
+                patch.object(launcher, "run_cli", return_value=result) as run:
+            code = launcher.launch("configs/settings.json")
+        return code, run
+
+    def test_evolve_dispatches_threshold_and_budgets(self):
+        code, run = self.launch(["y", "4", "2", "2", "3", "3", "0.9", "96", "1000", "y"])
+        self.assertEqual(code, 0)
+        args = run.call_args.args[0]
+        self.assertIn("evolve", args)
+        self.assertEqual(args[args.index("--min-pass-rate") + 1], "0.9")
+        self.assertEqual(args[args.index("--production-max-requests") + 1], "1000")
+        self.assertIn("--fresh", args)
+
+    def test_no_cycles_seeds_once_then_produces(self):
+        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 2)
+        seed, production = [call.args[0] for call in run.call_args_list]
+        self.assertIn("seed", seed)
+        self.assertIn("produce", production)
+        self.assertEqual(production[production.index("--prompt-bundle") + 1],
+                         str(PROJECT / "output/launcher_test/seed/prompt_bundle.json"))
+
+    def test_final_no_makes_no_api_calls(self):
+        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "n"])
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+
+    def test_seed_failure_stops_production(self):
+        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"], result=2)
+        self.assertEqual(code, 2)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("seed", run.call_args.args[0])
+
+    def test_existing_bundle_runs_production_only(self):
+        bundle = PROJECT / "output/previous/prompt_bundle.json"
+        with patch.object(launcher, "load_bundle") as load:
+            code, run = self.launch(["n", "y", "", "", "", "y"], bundle=bundle)
+        self.assertEqual(code, 0)
+        load.assert_called_once_with(bundle)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("produce", run.call_args.args[0])
+
+    def test_declining_resume_stops_before_dispatch(self):
+        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "n"], output_exists=True)
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+
+    def test_too_few_images_stops_before_dispatch(self):
+        with self.assertRaises(Invalid):
+            self.launch(["y", "", ""], count=3)
+
+    def test_resume_does_not_pass_fresh(self):
+        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "y", "y"],
+                                output_exists=True)
+        self.assertEqual(code, 0)
+        self.assertNotIn("--fresh", run.call_args.args[0])
+
+    def test_yes_no_reprompts_and_accepts_defaults(self):
+        with patch("builtins.input", side_effect=["maybe", "YES", ""]):
+            self.assertTrue(launcher.yes_no("确认"))
+            self.assertFalse(launcher.yes_no("确认", False))
+
+    def test_account_placeholder_is_rejected(self):
+        self.settings["api"]["sub_account_name"] = "填写你的华为账号"
+        with self.assertRaises(Invalid):
+            launcher.validate_api(self.settings["api"])

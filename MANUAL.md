@@ -2,6 +2,110 @@
 
 本文给出从零开始的完整操作流程。推荐先小批试标注，人工检查通过后再全量生产。
 
+
+## 交互向导使用步骤
+
+首次部署按以下命令准备。`settings.local.json` 保存目标机器自己的设置，后续更新代码时继续使用。
+
+```bash
+git clone https://github.com/hitmhj/huawei_261128.git
+cd huawei_261128
+cp configs/settings.json configs/settings.local.json
+mkdir -p image/my_dataset
+vi configs/settings.local.json
+bash start.sh
+```
+
+将数据集整个目录放到 `image/` 下，例如 `image/my_dataset/英语/截图/01.png`。图片可以有任意层级。想只运行某个数据集时，把 `pipeline.image_dir` 设置为 `image/my_dataset`，或在交互中选择 n 后输入该路径。默认扫描 `image/` 下所有数据集。`sample_id` 相对于你确认的图片根目录生成。
+
+运行前配置以下字段。
+
+| 字段 | 含义及默认值 |
+| --- | --- |
+| `api.sub_account_name` | 目标机器的真实华为子账号，必填 |
+| `api.model` / `judge_model` | 默认 `gpt-6.1-sol`，须由目标服务授权 |
+| `api.model_agent` | 默认 `yibu` |
+| `pipeline.image_dir` | 默认 `image`，建议指定本批数据集目录 |
+| `pipeline.run_name` | 输出子目录名，默认 `evolve_01` |
+| `pipeline.workers` | 并发图片数，默认 4 |
+| `pipeline.max_retries` | 单项最大重试次数，默认 2 |
+| `pipeline.sample_size` | 每批试标数，默认 2 |
+| `pipeline.max_rounds` | 循环最多轮数，默认 3，至少 2 |
+| `pipeline.min_pass_rate` | 候选晋级通过率，默认 1.0 |
+| `pipeline.max_requests` | 单次启动的试标/迭代调用上限，默认 96 |
+| `pipeline.production_max_requests` | 单次启动的全量调用上限，默认 10000 |
+| `pipeline.resume` | 是否允许恢复检查点，默认 true |
+
+先检查 Python 环境。
+
+```bash
+python3 --version
+python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+```
+
+启动时脚本检查 Python 版本，向导检查配置、账号是否填写和 SDK 模块可发现性。实际账号有效性、模型权限、网络和真实图片兼容性需要目标服务的首次调用验证。
+
+典型交互如下，路径随部署位置变化。
+
+```text
+图片目录是 /home/user/huawei_261128/image/my_dataset，确认吗？ [Y/n] y
+递归发现 120 张支持格式的图片。
+输出目录是 /home/user/huawei_261128/output/batch_01，确认吗？ [Y/n] y
+是否执行循环迭代，达标后自动全量生产？ [Y/n] y
+并发线程数 [4]：
+每项最大重试次数 [2]：
+每批试标图片数 [2]：
+每阶段最多保留的示例数 [3]：
+最多迭代轮数 [3]：
+整图通过率阈值（0 到 1，1 表示全部通过） [1.0]：0.95
+试标/迭代 API 调用次数上限 [96]：
+全量生产 API 调用次数上限 [10000]：
+确认使用华为 API 发送图片及文本并开始运行？ [y/N] y
+```
+
+`y/yes/n/no` 大小写均可。路径确认输入 n 后可以重新填写，空格和中文路径可以直接输入。所有路径相对于项目根目录解析，也接受项目内绝对路径。退出使用 Ctrl+C。最终确认按回车会取消。
+
+选择循环迭代时，第一批形成候选及 Few-shot，后续批次验证。`min_pass_rate=0.95` 表示验证批次中至少 95% 图片完成四阶段标注并通过门禁。每批 2 张时通过率只有 0、0.5、1，若要区分 95% 和 100%，请增大批次。该比例是自动门禁通过率，语义质检仍由模型判断。
+
+不循环时会继续询问是否使用已有冻结 Prompt 包。选择 y 可指定包路径并直接全量生产。选择 n 会运行一次 `seed` 并冻结包，然后 `produce`。这一路径由你选择跳过多批候选验证，通过率阈值用于循环模式。试标阶段返回失败时不会继续启动全量。
+
+```text
+output/batch_01/
+├── evolution.json           # 循环模式的轮次、达标和停止原因
+├── round_01/ ...            # 循环模式各批产物
+├── seed/                   # 单次试标模式的试标产物及 Prompt 包
+└── production/
+    ├── metadata.jsonl
+    ├── macro_blocks.jsonl
+    ├── propositions.jsonl
+    ├── additional_info.jsonl
+    ├── checkpoints/
+    ├── events.jsonl
+    └── viewer.html
+```
+
+部分目录仅在对应模式下生成。全量中部分样本失败时，查看事件及 HTML，进程返回非零退出码。循环未达标时查看 `evolution.json`，全量目录可能尚未生成。
+
+再次执行相同入口、确认相同目录和选项，会询问是否续跑。恢复前会核对配置和图片指纹，成功阶段可以跳过。选择 n 会退出，随后重新启动并指定新目录。修改标注语义相关配置后请使用新目录。更换运行模式也使用新目录。跨机器迁移旧输出可能因为图片文件属性变化而无法恢复，应在新机器新建运行。
+
+调用预算按每次进程计数，恢复运行会重新获得该次启动的预算。`seed` 和 `produce` 使用各自上限。调用次数与图片数不同，同一张图片可能经历多个标注、质检及返工请求。一个输出目录只由一个进程使用。
+
+旧版 `images/` 数据目录仍可通过配置和命令行使用。旧的带参数 Shell 命令仍走原始命令行入口。交互配置不会自动写回文件，长期使用的设置请写入 `settings.local.json`。
+
+| 遇到的情况 | 处理方式 |
+| --- | --- |
+| 子账号未填写 | 编辑实际使用的配置文件的 `api.sub_account_name` |
+| SDK 模块缺失 | 激活公司提供的 Python 环境，或按内部说明设置 PYTHONPATH |
+| 环境内解释器名称不同 | 使用 `PYTHON_BIN=/实际环境/bin/python bash start.sh` |
+| 找不到图片 | 确认目录和支持的扩展名，符号链接会被跳过 |
+| 循环图片不足 | 至少 4 张，每批试标数不超过总数的一半 |
+| 输入与输出重叠 | 输入放 image 下，输出放 output 下 |
+| 旧运行不相容 | 使用新的运行目录名 |
+| Prompt 包不匹配 | 使用当前量表、分类体系和 Prompt 生成的新包 |
+| API 报错 | 检查目标服务网络、子账号权限和模型授权 |
+
+代码发布时 `image/` 中的数据、`images/`、运行产物和 `configs/settings.local.json` 均被忽略。仓库中的 `configs/settings.json` 为通用模板，账号留空。上述内容以外的文件依照项目 `.gitignore` 处理。
+
 ## 1. 当前版本
 
 - 模型：`gpt-6.1-sol`

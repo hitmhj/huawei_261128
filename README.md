@@ -1,12 +1,50 @@
 # Huawei Multimodal Annotation Pipeline
 
-多语种图片到中文的四阶段自动标注管线。项目只调用华为 `hm_aigc` 接口，固定使用 `gpt-6.1-sol`。适用于任意安装了 Python 3 和公司 `hmwrangler` 模块的 Linux 服务器。
+多语种图片到中文的四阶段自动标注管线。项目只调用华为 `hm_aigc` 接口，固定使用 `gpt-6.1-sol`。适用于任意安装了 Python 3.10 或以上和公司 `hmwrangler` 模块的 Linux 服务器。
 
 - GitHub：`https://github.com/hitmhj/huawei_261128`
 - 模型：`gpt-6.1-sol`
 - 统一入口：`scripts/run.sh`
 - 运行方式：直接执行 Python
 - 手把手教程：[MANUAL.md](MANUAL.md)
+
+
+## Linux 交互式启动
+
+```bash
+git clone https://github.com/hitmhj/huawei_261128.git
+cd huawei_261128
+cp configs/settings.json configs/settings.local.json
+mkdir -p image/my_dataset
+# 将图片数据集目录复制到 image/，编辑下面的配置
+vi configs/settings.local.json
+bash start.sh
+```
+
+已有副本用 `git pull --ff-only` 更新。运行环境需要 Python 3.10 或以上，以及公司内部提供的 `hmwrangler_init` 和 `hmwrangler`。SDK 安装与账号授权由目标机器的华为环境提供。
+
+填写 `api.sub_account_name`，按需修改 `pipeline.min_pass_rate`、`image_dir` 和运行预算。`settings.local.json` 被 Git 忽略，交互入口优先读取它。交互中调整的选项只对本次生效。详细交互说明及故障处理见 [MANUAL.md](MANUAL.md)。
+
+`bash start.sh` 会逐项确认图片目录、输出目录、循环迭代、并发、重试、试标数量、通过率和调用预算，并在运行前展示实际命令。按回车采用提示中的默认值，最后的执行确认默认取消。已有输出会询问是否续跑。
+
+选择循环迭代时，按原有 `evolve` 机制验证候选，达到通过率阈值后全量生产。选择不循环时，可选已有 Prompt 包直接生产，也可先做一次 `seed` 再 `produce`。单次试标失败时流程停止。四阶段全量产物统一位于 `output/<运行名>/production/`。
+
+配置中的 `min_pass_rate` 为整图完成全部四阶段及质检的比例，取值大于 0 且不超过 1。它控制循环迭代的候选晋级。所有样本仍接受原有结构和语义质检。循环至少需要 4 张图、两批验证，达到轮数、数据或预算上限且未达标时停止。
+
+自定义解释器与显式配置可这样启动。
+
+```bash
+PYTHON_BIN=/path/to/env/bin/python bash start.sh
+bash start.sh --interactive --config configs/settings.local.json
+```
+
+原有带参数命令继续使用命令行模式。命令行模式通过 `--config` 显式指定本机配置。
+
+```bash
+bash start.sh --config configs/settings.local.json --mode evolve --images image/my_dataset --out batch_01 --allow-api
+```
+
+API 调用上限包含标注、质检和重试。上限按每次进程计数，续跑会重新计数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
 
 ## 1. 功能
 
@@ -67,7 +105,7 @@ bash -n scripts/run.sh
 {
   "version": 1,
   "pipeline": {
-    "image_dir": "images",
+    "image_dir": "image",
     "output_root": "output",
     "run_name": "evolve_01",
     "prompt_bundle": null,
@@ -110,7 +148,7 @@ cat configs/taxonomy.json
 
 ## 4. 放图片
 
-默认目录是项目内 `images/`。支持任意层级嵌套：
+默认目录是项目内 `image/`。旧版的 `images/` 仍可通过配置或 `--images` 指定。支持任意层级嵌套：
 
 ```text
 images/

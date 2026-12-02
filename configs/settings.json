@@ -1,7 +1,7 @@
 {
   "version": 1,
   "pipeline": {
-    "image_dir": "images",
+    "image_dir": "image",
     "output_root": "output",
     "run_name": "evolve_01",
     "prompt_bundle": null,
