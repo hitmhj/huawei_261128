@@ -52,7 +52,8 @@ def exhausted(samples):
     return any(e["code"] == "budget" for sample in samples for e in sample.events)
 
 
-def evolve(images, output, backend, settings, *, config, image_root=None, previous=None, progress=print, resume=False):
+def evolve(images, output, backend, settings, *, config, image_root=None, previous=None, progress=print, resume=False,
+           generate_html=True):
     images = sorted(images)
     image_root = common_image_root(images) if image_root is None else image_root
     batch_size = settings.batch_size
@@ -63,7 +64,7 @@ def evolve(images, output, backend, settings, *, config, image_root=None, previo
     report = {"status": "interrupted", "stop_reason": None, "rounds": [], "production": None}
     try:
         return run_cycle(images, output, settings, config, previous, progress,
-                         evolution_budget, production_budget, report, resume, image_root)
+                         evolution_budget, production_budget, report, resume, image_root, generate_html)
     finally:
         report["requests"] = {
             "evolution": {"limit": evolution_budget.limit, "used": evolution_budget.used},
@@ -72,7 +73,8 @@ def evolve(images, output, backend, settings, *, config, image_root=None, previo
         write_json(output / "evolution.json", report)
 
 
-def run_cycle(images, output, settings, config, previous, progress, evolution_budget, production_budget, report, resume, image_root):
+def run_cycle(images, output, settings, config, previous, progress, evolution_budget, production_budget, report, resume, image_root,
+              generate_html=True):
     lessons = collect_lessons((), previous)
     pool = []
     active = None
@@ -87,7 +89,8 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
         first_count = evolution_budget.used
         samples = run(batch, round_dir, Pipeline(evolution_budget, prompts, examples, retries=settings.retries),
                       settings.workers, image_root=image_root, config={**config, "phase": "evolution", "round": number,
-                                                "input_bundle_sha256": digest}, progress=progress, resume=resume)
+                                                "input_bundle_sha256": digest}, progress=progress, resume=resume,
+                      generate_html=generate_html)
         require(all(stamp(path) == before[relative_sample_id(path, image_root)] for path in batch), "image",
                 "a sampled image changed during annotation; no production bundle was promoted")
         if active is not None:
@@ -135,7 +138,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
                   Pipeline(production_budget, frozen["prompts"], frozen["examples"], retries=settings.retries),
                   settings.workers, image_root=image_root, config={**config, "phase": "production", "prompt_bundle_sha256": digest,
                                             "reused_round": number, "reused_sample_ids": sorted(reuse)},
-                  progress=progress, reuse=reuse, resume=resume)
+                  progress=progress, reuse=reuse, resume=resume, generate_html=generate_html)
     write_json(output / "production" / "lessons.json", collect_lessons(samples, lessons))
     completed = len(passed(samples))
     full = completed == len(images)

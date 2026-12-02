@@ -49,6 +49,14 @@ def read_json(path):
 
 
 class EvolutionTests(unittest.TestCase):
+    def test_skip_html_applies_to_every_round_and_production(self):
+        target = self.root / "without_html"
+        code = evolve(self.paths, target, ToyModel(), self.config, config={},
+                      progress=lambda _: None, generate_html=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(list(target.rglob("viewer.html")), [])
+        self.assertTrue((target / "production/propositions.jsonl").is_file())
+
     @classmethod
     def setUpClass(cls):
         cls.root = Path(tempfile.mkdtemp(prefix=".offline-evolve-", dir=Path(__file__).resolve().parent))

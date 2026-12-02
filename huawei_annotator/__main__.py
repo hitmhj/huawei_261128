@@ -59,6 +59,7 @@ def parser():
         worker.add_argument("--allow-api", action="store_true",
                             help="authorize image/context sharing and API charges")
         worker.add_argument("--fresh", action="store_true", help="require a new output directory")
+        worker.add_argument("--no-html", action="store_true", help="skip automatic HTML report generation")
     for command, minimum in [("seed", 1), ("evolve", 2)]:
         seed = sub.choices[command]
         seed.add_argument("--sample-size", type=bounded(minimum, 10000))
@@ -188,10 +189,10 @@ def annotate(args, settings):
     try:
         if evolution_settings is not None:
             return evolve(paths, output, backend, evolution_settings, config=config,
-                          image_root=images, previous=previous, resume=resume)
+                          image_root=images, previous=previous, resume=resume, generate_html=not args.no_html)
         model = backend if max_requests is None else RequestBudget(backend, max_requests)
         samples = run(paths, output, Pipeline(model, prompts, examples, retries=retries),
-                      workers, config=config, image_root=images, resume=resume)
+                      workers, config=config, image_root=images, resume=resume, generate_html=not args.no_html)
     finally:
         backend.close()
     lessons = collect_lessons(samples, previous)

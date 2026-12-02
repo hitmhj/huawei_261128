@@ -416,7 +416,8 @@ def completed(pool, function, items, limit):
             future.cancel()
 
 
-def run(images, output, pipeline, workers, *, config, image_root=None, progress=print, reuse=None, resume=False):
+def run(images, output, pipeline, workers, *, config, image_root=None, progress=print, reuse=None, resume=False,
+        generate_html=True):
     """Run each stage in parallel and restart from validated per-sample checkpoints."""
     reuse = {} if reuse is None else reuse
     image_root = common_image_root(images) if image_root is None else Path(image_root).resolve()
@@ -507,10 +508,14 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                                              if e["status"] in {"failed", "blocked"}))
     write_json(output / "summary.json", {"selected": len(samples), "stages": counts,
                                          "completed": counts[STAGES[-1]]["accepted"]})
-    viewer = build_viewer(output, image_root=image_root, context=context)
+    if generate_html:
+        viewer = build_viewer(output, image_root=image_root, context=context)
+        destination = f"审阅页面={viewer}"
+    else:
+        destination = f"HTML生成=跳过 | 结果目录={output}"
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     final_line = (f"{stamp} 运行完成 | 完成={counts[STAGES[-1]]['accepted']}/{len(samples)} "
-                  f"| 审阅页面={viewer}")
+                  f"| {destination}")
     progress(final_line)
     with (output / "progress.log").open("a", encoding="utf-8") as stream:
         stream.write(final_line + "\n")

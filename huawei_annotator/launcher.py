@@ -114,6 +114,7 @@ def launch(config):
     if bundle is None:
         budget = number("试标/迭代 API 调用次数上限", pipeline["max_requests"], 1, 1_000_000)
     production_budget = number("全量生产 API 调用次数上限", pipeline["production_max_requests"], 1, 1_000_000)
+    generate_html = yes_no("是否生成 HTML 可视化报告？")
     resume = False
     if output.exists():
         require(output.is_dir(), "path", "输出位置已经是文件，请更换目录")
@@ -124,6 +125,8 @@ def launch(config):
         require(pipeline["resume"] is True, "config", "续跑需要在配置中设置 pipeline.resume=true")
         print("程序会核对图片、模式和 Prompt 指纹，相容时恢复已有检查点。")
     common = ["--images", str(images), "--workers", str(workers), "--max-retries", str(retries), "--allow-api"]
+    if not generate_html:
+        common.append("--no-html")
     if not resume:
         common.append("--fresh")
     commands = []
@@ -152,7 +155,11 @@ def launch(config):
         if code:
             print(f"阶段停止，退出码 {code}。请检查日志和输出，修复后按相同选项续跑。")
             return code
-    print(f"运行完成。全量结果：{output / 'production'}\n浏览报告：{output / 'production' / 'viewer.html'}")
+    print(f"运行完成。全量结果：{output / 'production'}")
+    if generate_html:
+        print(f"浏览报告：{output / 'production' / 'viewer.html'}")
+    else:
+        print("本次已跳过 HTML 生成，可稍后使用 viewer 命令补充生成。")
     return 0
 
 

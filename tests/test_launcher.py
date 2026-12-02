@@ -19,16 +19,19 @@ class LauncherTests(unittest.TestCase):
         self.settings = deepcopy(load_control("settings"))
         self.settings["api"]["sub_account_name"] = "offline-account"
 
-    def launch(self, answers, count=4, output_exists=False, result=0, bundle=None):
+    def launch(self, answers, count=4, output_exists=False, result=0, bundle=None, html="y"):
         images = PROJECT / "image"
         output = PROJECT / "output" / "launcher_test"
+        responses = iter(answers)
+        def reply(prompt):
+            return html if "是否生成 HTML" in prompt else next(responses)
         with patch.object(launcher, "load_settings", return_value=self.settings), \
                 patch.object(launcher, "sdk_available"), \
                 patch.object(launcher, "confirm_path", side_effect=[images, output, bundle]), \
                 patch.object(launcher, "discover", return_value=[images / f"{n}.png" for n in range(count)]), \
                 patch.object(Path, "exists", return_value=output_exists), \
                 patch.object(Path, "is_dir", return_value=True), \
-                patch("builtins.input", side_effect=answers), \
+                patch("builtins.input", side_effect=reply), \
                 patch.object(launcher, "run_cli", return_value=result) as run:
             code = launcher.launch("configs/settings.json")
         return code, run
@@ -41,6 +44,19 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(args[args.index("--min-pass-rate") + 1], "0.9")
         self.assertEqual(args[args.index("--production-max-requests") + 1], "1000")
         self.assertIn("--fresh", args)
+        self.assertNotIn("--no-html", args)
+
+    def test_no_html_is_forwarded_to_evolve(self):
+        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "y"], html="n")
+        self.assertEqual(code, 0)
+        self.assertIn("--no-html", run.call_args.args[0])
+
+    def test_no_html_is_forwarded_to_seed_and_produce(self):
+        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"], html="n")
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertIn("--no-html", call.args[0])
 
     def test_no_cycles_seeds_once_then_produces(self):
         code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"])

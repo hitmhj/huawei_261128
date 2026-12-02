@@ -64,6 +64,24 @@ class FakeModel:
 
 
 class OfflinePipelineTests(unittest.TestCase):
+    def test_skip_html_then_resume_with_html_preserves_checkpoints(self):
+        from huawei_annotator.__main__ import main
+        target = PROJECT / "output/tests" / self.root.name / "optional_html"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        config = {"images": self.images.relative_to(PROJECT).as_posix()}
+        run([self.images / "good.png"], target, Pipeline(FakeModel(), PROMPTS, {}, retries=1),
+            workers=1, config=config, image_root=self.images, progress=lambda _: None, generate_html=False)
+        self.assertFalse((target / "viewer.html").exists())
+        self.assertTrue((target / "run_context.json").is_file())
+        self.assertTrue((target / "propositions.jsonl").is_file())
+        self.assertEqual(main(["viewer", "--run", str(target)]), 0)
+        self.assertTrue((target / "viewer.html").is_file())
+        second = FakeModel()
+        run([self.images / "good.png"], target, Pipeline(second, PROMPTS, {}, retries=1),
+            workers=1, config=config, image_root=self.images, progress=lambda _: None, resume=True,
+            generate_html=True)
+        self.assertEqual(sum(second.calls.values()), 0)
+
     @classmethod
     def setUpClass(cls):
         # Keep the small fixtures in the project so verification never needs a delete operation.
