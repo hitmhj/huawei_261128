@@ -1,6 +1,5 @@
 """Interactive Linux launch wizard using the existing annotation CLI."""
 import argparse
-import importlib.util
 from pathlib import Path
 import shlex
 import sys
@@ -8,6 +7,7 @@ import sys
 from .__main__ import inside_project, load_settings, main as run_cli, output_path
 from .bundle import load_bundle
 from .config import PROJECT
+from .environment import load_sdk
 from .pipeline import discover
 from .schema import Invalid, require
 
@@ -56,11 +56,9 @@ def image_path(value):
 
 def sdk_available():
     try:
-        available = all(importlib.util.find_spec(name) is not None
-                        for name in ("hmwrangler_init", "hmwrangler"))
-    except (ImportError, ValueError):
-        available = False
-    require(available, "sdk", "当前 Python 缺少 hmwrangler_init 或 hmwrangler，请准备华为 SDK 环境")
+        load_sdk()
+    except RuntimeError as exc:
+        require(False, "sdk", str(exc))
 
 
 def validate_api(api):
@@ -160,8 +158,7 @@ def launch(config):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="华为标注管线交互启动")
-    default_config = "configs/settings.local.json" if (PROJECT / "configs/settings.local.json").exists() else "configs/settings.json"
-    parser.add_argument("--config", default=default_config)
+    parser.add_argument("--config", default="configs/settings.json")
     args = parser.parse_args(argv)
     try:
         return launch(args.config)

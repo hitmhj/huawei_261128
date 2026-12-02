@@ -9,6 +9,12 @@ from huawei_annotator.schema import Invalid
 
 
 class LauncherTests(unittest.TestCase):
+    def test_default_always_uses_single_settings_file(self):
+        with patch.object(launcher, "launch", return_value=0) as launch, \
+                patch.object(Path, "exists", return_value=True):
+            self.assertEqual(launcher.main([]), 0)
+        launch.assert_called_once_with("configs/settings.json")
+
     def setUp(self):
         self.settings = deepcopy(load_control("settings"))
         self.settings["api"]["sub_account_name"] = "offline-account"

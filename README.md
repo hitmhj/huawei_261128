@@ -14,16 +14,15 @@
 ```bash
 git clone https://github.com/hitmhj/huawei_261128.git
 cd huawei_261128
-cp configs/settings.json configs/settings.local.json
 mkdir -p image/my_dataset
 # 将图片数据集目录复制到 image/，编辑下面的配置
-vi configs/settings.local.json
+vi configs/settings.json
 bash start.sh
 ```
 
-已有副本用 `git pull --ff-only` 更新。运行环境需要 Python 3.10 或以上，以及公司内部提供的 `hmwrangler_init` 和 `hmwrangler`。SDK 安装与账号授权由目标机器的华为环境提供。
+已有副本用 `git pull --ff-only` 更新。运行环境需要 Python 3.10 或以上，以及公司内部提供的 `hmwrangler_init` 和 `hmwrangler`。SDK 安装与账号授权由目标机器的华为环境提供。已有可用 Python 环境时直接复用，启动脚本使用当前解释器。`bash start.sh --check-env` 可单独检查解释器版本、SDK 导入和接口是否存在。
 
-填写 `api.sub_account_name`，按需修改 `pipeline.min_pass_rate`、`image_dir` 和运行预算。`settings.local.json` 被 Git 忽略，交互入口优先读取它。交互中调整的选项只对本次生效。详细交互说明及故障处理见 [MANUAL.md](MANUAL.md)。
+填写 `api.sub_account_name`，按需修改 `pipeline.min_pass_rate`、`image_dir` 和运行预算。交互入口和命令行入口默认统一读取 `configs/settings.json`。交互中调整的选项只对本次生效。详细交互说明及故障处理见 [MANUAL.md](MANUAL.md)。
 
 `bash start.sh` 会逐项确认图片目录、输出目录、循环迭代、并发、重试、试标数量、通过率和调用预算，并在运行前展示实际命令。按回车采用提示中的默认值，最后的执行确认默认取消。已有输出会询问是否续跑。
 
@@ -35,13 +34,13 @@ bash start.sh
 
 ```bash
 PYTHON_BIN=/path/to/env/bin/python bash start.sh
-bash start.sh --interactive --config configs/settings.local.json
+bash start.sh --interactive --config configs/settings.json
 ```
 
 原有带参数命令继续使用命令行模式。命令行模式通过 `--config` 显式指定本机配置。
 
 ```bash
-bash start.sh --config configs/settings.local.json --mode evolve --images image/my_dataset --out batch_01 --allow-api
+bash start.sh --config configs/settings.json --mode evolve --images image/my_dataset --out batch_01 --allow-api
 ```
 
 API 调用上限包含标注、质检和重试。上限按每次进程计数，续跑会重新计数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
@@ -70,10 +69,16 @@ cd huawei_261128
 
 ### 2.2 Python 与华为模块
 
-要求 `python3` 可从 `PATH` 找到，并且该环境能执行：
+使用服务器现有 Python 环境，版本须为 3.10 或以上。启动脚本优先使用 `python`，找不到时使用 `python3`。可以执行以下环境检查。
 
 ```bash
-python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+bash start.sh --check-env
+```
+
+也可以在同一解释器中检查 SDK：
+
+```bash
+python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 ```
 
 如果失败，先由内部环境提供 `hmwrangler` 和 `hmwrangler_init`，或把其所在目录加入 `PYTHONPATH`。
@@ -329,7 +334,7 @@ huawei_261128/
 
 ```bash
 which python3
-python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 ```
 
 ### `api.sub_account_name must be configured`

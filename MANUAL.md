@@ -3,16 +3,34 @@
 本文给出从零开始的完整操作流程。推荐先小批试标注，人工检查通过后再全量生产。
 
 
+## 服务器已有 Python 环境
+
+直接使用服务器现有 Python，版本要求 3.10 或以上。项目业务代码使用 Python 标准库，华为接口通过内部 SDK 提供。PyTorch 可以导入说明当前环境具备 PyTorch，华为 SDK 还需在同一个解释器中可导入。
+
+```bash
+python --version
+bash start.sh --check-env
+```
+
+环境检查会显示实际解释器、版本和环境目录，并导入 `hmwrangler_init`、`hmwrangler`，检查 `hm_aigc.aigc_managed` 是否可调用。该检查不调用模型。实际账号权限与服务连通性由正式请求验证。
+
+确认环境后，直接编辑 `configs/settings.json` 并执行 `bash start.sh`。如有多个 Python，可显式指定。
+
+```bash
+PYTHON_BIN=/实际环境/bin/python bash start.sh
+```
+
+`conda: not found` 表示当前终端找不到 Conda 命令。部署使用现有 Python 即可。旧版使用了额外配置文件的用户，可将需要的设置合并到 `configs/settings.json`，默认入口统一读取这个文件。
+
 ## 交互向导使用步骤
 
-首次部署按以下命令准备。`settings.local.json` 保存目标机器自己的设置，后续更新代码时继续使用。
+首次部署按以下命令准备，直接编辑 `configs/settings.json` 中的运行参数和华为子账号。
 
 ```bash
 git clone https://github.com/hitmhj/huawei_261128.git
 cd huawei_261128
-cp configs/settings.json configs/settings.local.json
 mkdir -p image/my_dataset
-vi configs/settings.local.json
+vi configs/settings.json
 bash start.sh
 ```
 
@@ -40,10 +58,10 @@ bash start.sh
 
 ```bash
 python3 --version
-python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 ```
 
-启动时脚本检查 Python 版本，向导检查配置、账号是否填写和 SDK 模块可发现性。实际账号有效性、模型权限、网络和真实图片兼容性需要目标服务的首次调用验证。
+启动时脚本检查 Python 版本，向导检查配置、账号是否填写，并实际导入 SDK 和检查 aigc_managed 接口。实际账号有效性、模型权限、网络和真实图片兼容性需要目标服务的首次调用验证。
 
 典型交互如下，路径随部署位置变化。
 
@@ -90,7 +108,7 @@ output/batch_01/
 
 调用预算按每次进程计数，恢复运行会重新获得该次启动的预算。`seed` 和 `produce` 使用各自上限。调用次数与图片数不同，同一张图片可能经历多个标注、质检及返工请求。一个输出目录只由一个进程使用。
 
-旧版 `images/` 数据目录仍可通过配置和命令行使用。旧的带参数 Shell 命令仍走原始命令行入口。交互配置不会自动写回文件，长期使用的设置请写入 `settings.local.json`。
+旧版 `images/` 数据目录仍可通过配置和命令行使用。旧的带参数 Shell 命令仍走原始命令行入口。交互配置不会自动写回文件，长期使用的设置请写入 `configs/settings.json`。
 
 | 遇到的情况 | 处理方式 |
 | --- | --- |
@@ -104,7 +122,7 @@ output/batch_01/
 | Prompt 包不匹配 | 使用当前量表、分类体系和 Prompt 生成的新包 |
 | API 报错 | 检查目标服务网络、子账号权限和模型授权 |
 
-代码发布时 `image/` 中的数据、`images/`、运行产物和 `configs/settings.local.json` 均被忽略。仓库中的 `configs/settings.json` 为通用模板，账号留空。上述内容以外的文件依照项目 `.gitignore` 处理。
+运行前直接在 `configs/settings.json` 中填写账号和参数。仓库发布版本中的账号留空。图片和运行产物按 `.gitignore` 处理。
 
 ## 1. 当前版本
 
@@ -139,14 +157,15 @@ cd huawei_261128
 确认启动时使用的就是正确的 `python3`：
 
 ```bash
-which python3
-python3 --version
+which python
+python --version
+bash start.sh --check-env
 ```
 
 确认华为模块可导入：
 
 ```bash
-python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 ```
 
 必须输出：
@@ -500,7 +519,7 @@ bash scripts/run.sh \
 
 ```bash
 which python3
-python3 -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
+python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 ```
 
 ### `sub_account_name must be configured`
