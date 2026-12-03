@@ -51,6 +51,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("--no-html", run.call_args.args[0])
 
+    def test_interactive_zero_means_unlimited(self):
+        code, run = self.launch(["y", "", "", "", "", "", "", "0", "0", "y"])
+        self.assertEqual(code, 0)
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--max-requests") + 1], "0")
+        self.assertEqual(args[args.index("--production-max-requests") + 1], "0")
+
     def test_no_html_is_forwarded_to_seed_and_produce(self):
         code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"], html="n")
         self.assertEqual(code, 0)

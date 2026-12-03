@@ -43,7 +43,7 @@ bash start.sh --interactive --config configs/settings.json
 bash start.sh --config configs/settings.json --mode evolve --images image/my_dataset --out batch_01 --allow-api
 ```
 
-API 调用上限包含标注、质检和重试。上限按每次进程计数，续跑会重新计数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
+配置中的 `max_requests: null` 或 `0` 表示试标/迭代 API 调用次数不限制。`production_max_requests` 也支持 `null` 或 `0`，按需设置全量生产上限。交互输入 `0`、命令行参数 `--max-requests 0` 或 `--production-max-requests 0` 同样表示不限制。默认试标/迭代不限次数，全量默认 10000 次。有限的 API 调用上限包含标注、质检和重试。调用次数按每次进程计数，续跑会重新计数。修改调用次数上限后可以沿用原输出目录续跑，报告中的 `limit: null` 表示不限制，`used` 仍记录已用次数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
 
 ## 1. 功能
 
@@ -123,7 +123,7 @@ bash -n scripts/run.sh
     "few_shot": 3,
     "max_rounds": 3,
     "min_pass_rate": 1.0,
-    "max_requests": 96,
+    "max_requests": null,
     "production_max_requests": 10000
   },
   "api": {

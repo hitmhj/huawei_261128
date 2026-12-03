@@ -20,8 +20,8 @@ class EvolutionConfig:
     seed: int
     few_shot: int
     min_pass_rate: float
-    evolution_requests: int
-    production_requests: int
+    evolution_requests: int | None
+    production_requests: int | None
     workers: int
     retries: int
 
@@ -49,7 +49,13 @@ def passed(samples):
 
 
 def exhausted(samples):
-    return any(e["code"] == "budget" for sample in samples for e in sample.events)
+    for sample in samples:
+        latest = {event["stage"]: event for event in sample.events
+                  if event["status"] in {"failed", "blocked"}}
+        if any(event["code"] == "budget" and event["status"] == "failed" and stage not in sample.records
+               for stage, event in latest.items()):
+            return True
+    return False
 
 
 def evolve(images, output, backend, settings, *, config, image_root=None, previous=None, progress=print, resume=False,
@@ -112,7 +118,7 @@ def run_cycle(images, output, settings, config, previous, progress, evolution_bu
             winner = (number, before, accepted)
             stop = "quality_threshold"
             break
-        if hit_budget or evolution_budget.used >= evolution_budget.limit:
+        if hit_budget or evolution_budget.exhausted:
             stop = "evolution_budget"
             break
         if number == settings.max_rounds:

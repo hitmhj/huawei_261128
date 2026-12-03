@@ -50,8 +50,8 @@ bash start.sh
 | `pipeline.sample_size` | 每批试标数，默认 2 |
 | `pipeline.max_rounds` | 循环最多轮数，默认 3，至少 2 |
 | `pipeline.min_pass_rate` | 候选晋级通过率，默认 1.0 |
-| `pipeline.max_requests` | 单次启动的试标/迭代调用上限，默认 96 |
-| `pipeline.production_max_requests` | 单次启动的全量调用上限，默认 10000 |
+| `pipeline.max_requests` | 试标/迭代调用上限，默认 null；null 或 0 表示不限制 |
+| `pipeline.production_max_requests` | 全量调用上限，默认 10000；null 或 0 表示不限制 |
 | `pipeline.resume` | 是否允许恢复检查点，默认 true |
 
 先检查 Python 环境。
@@ -76,8 +76,8 @@ python -c "import hmwrangler_init; from hmwrangler import hm_aigc; print('OK')"
 每阶段最多保留的示例数 [3]：
 最多迭代轮数 [3]：
 整图通过率阈值（0 到 1，1 表示全部通过） [1.0]：0.95
-试标/迭代 API 调用次数上限 [96]：
-全量生产 API 调用次数上限 [10000]：
+试标/迭代 API 调用次数上限（0 表示不限制） [0]：
+全量生产 API 调用次数上限（0 表示不限制） [10000]：
 是否生成 HTML 可视化报告？ [Y/n] y
 确认使用华为 API 发送图片及文本并开始运行？ [y/N] y
 ```
@@ -107,7 +107,7 @@ output/batch_01/
 
 再次执行相同入口、确认相同目录和选项，会询问是否续跑。恢复前会核对配置和图片指纹，成功阶段可以跳过。选择 n 会退出，随后重新启动并指定新目录。修改标注语义相关配置后请使用新目录。更换运行模式也使用新目录。跨机器迁移旧输出可能因为图片文件属性变化而无法恢复，应在新机器新建运行。
 
-调用预算按每次进程计数，恢复运行会重新获得该次启动的预算。`seed` 和 `produce` 使用各自上限。调用次数与图片数不同，同一张图片可能经历多个标注、质检及返工请求。一个输出目录只由一个进程使用。
+调用预算支持 JSON 的 `null` 或 `0` 表示不限制，交互中输入 `0` 表示不限制。有限预算按每次进程计数，恢复运行会重新获得该次启动的预算。只调整预算时可使用相同输出目录续跑。迭代报告中的 `requests.evolution.limit` 和 `requests.production.limit` 为 null 时表示不限制，used 仍记录本次调用次数。`seed` 和 `produce` 使用各自上限。调用次数与图片数不同，同一张图片可能经历多个标注、质检及返工请求。一个输出目录只由一个进程使用。
 
 旧版 `images/` 数据目录仍可通过配置和命令行使用。旧的带参数 Shell 命令仍走原始命令行入口。交互配置不会自动写回文件，长期使用的设置请写入 `configs/settings.json`。
 

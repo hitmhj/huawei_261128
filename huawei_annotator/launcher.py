@@ -112,8 +112,8 @@ def launch(config):
         print("通过率按完成全部四阶段及质检的图片数计算；至少用后一批验证候选 Prompt。")
     budget = None
     if bundle is None:
-        budget = number("试标/迭代 API 调用次数上限", pipeline["max_requests"], 1, 1_000_000)
-    production_budget = number("全量生产 API 调用次数上限", pipeline["production_max_requests"], 1, 1_000_000)
+        budget = number("试标/迭代 API 调用次数上限（0 表示不限制）", pipeline["max_requests"] or 0, 0, 1_000_000)
+    production_budget = number("全量生产 API 调用次数上限（0 表示不限制）", pipeline["production_max_requests"] or 0, 0, 1_000_000)
     generate_html = yes_no("是否生成 HTML 可视化报告？")
     resume = False
     if output.exists():
@@ -146,7 +146,7 @@ def launch(config):
     print("\n本次启动命令（选项仅对本次生效）：")
     for command in commands:
         print(shlex.join([sys.executable, "-u", "-B", "-m", "huawei_annotator", "--config", config, *command]))
-    print("调用上限按本次进程计数，包含质检和重试；续跑会重新计数。")
+    print("调用上限 0 表示不限制；调用次数包含质检和重试，续跑会重新计数。")
     if not yes_no("确认使用华为 API 发送图片及文本并开始运行？", False):
         print("已取消。")
         return 0

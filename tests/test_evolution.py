@@ -49,6 +49,36 @@ def read_json(path):
 
 
 class EvolutionTests(unittest.TestCase):
+    def test_unlimited_budgets_still_count_requests(self):
+        code, out, report = self.execute("unlimited", ToyModel(),
+                                         settings=replace(self.config, evolution_requests=None, production_requests=None))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 24})
+        self.assertEqual(report["requests"]["production"], {"limit": None, "used": 30})
+        self.assertEqual(report["status"], "production_complete")
+
+    def test_exact_evolution_limit_can_promote_a_completed_round(self):
+        code, out, report = self.execute("exact_limit", ToyModel(),
+                                         settings=replace(self.config, evolution_requests=24))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["stop_reason"], "quality_threshold")
+
+    def test_budget_failure_can_resume_with_unlimited_budget(self):
+        target = self.root / "resume_unlimited"
+        limited = replace(self.config, evolution_requests=13)
+        first = evolve(self.paths, target, ToyModel(), limited,
+                       config={"max_requests": 13, "production_max_requests": 80},
+                       progress=lambda _: None, generate_html=False)
+        self.assertEqual(first, 1)
+        unlimited = replace(self.config, evolution_requests=None, production_requests=None)
+        second = evolve(self.paths, target, ToyModel(), unlimited,
+                        config={"max_requests": None, "production_max_requests": None},
+                        progress=lambda _: None, resume=True, generate_html=False)
+        self.assertEqual(second, 0)
+        report = read_json(target / "evolution.json")
+        self.assertEqual(report["status"], "production_complete")
+        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 11})
+
     def test_skip_html_applies_to_every_round_and_production(self):
         target = self.root / "without_html"
         code = evolve(self.paths, target, ToyModel(), self.config, config={},

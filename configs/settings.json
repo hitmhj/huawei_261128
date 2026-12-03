@@ -14,7 +14,7 @@
     "few_shot": 3,
     "max_rounds": 3,
     "min_pass_rate": 1.0,
-    "max_requests": 96,
+    "max_requests": null,
     "production_max_requests": 10000
   },
   "api": {

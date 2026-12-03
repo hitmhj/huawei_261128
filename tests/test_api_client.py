@@ -75,6 +75,26 @@ class APIClientTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
+    def test_unlimited_budget_counts_parallel_requests(self):
+        backend = Mock()
+        model = RequestBudget(backend, None)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: model.complete("metadata", "system", {}, None), range(100)))
+        self.assertEqual(backend.complete.call_count, 100)
+        self.assertEqual(model.used, 100)
+        self.assertIsNone(model.remaining)
+        self.assertFalse(model.exhausted)
+
+    def test_zero_cli_limit_overrides_a_finite_configured_limit(self):
+        from huawei_annotator.__main__ import parser, pick, request_limit
+        args = parser().parse_args(["evolve", "--max-requests", "0"])
+        self.assertIsNone(request_limit(pick(args, "max_requests", 96)))
+        self.assertIsNone(request_limit(None))
+        self.assertEqual(request_limit(96), 96)
+        for value in (-1, True, "null", 1.5):
+            with self.assertRaises(Invalid):
+                request_limit(value)
+
     def test_shared_hard_budget_across_workers(self):
         backend = Mock()
         model = RequestBudget(backend, 3)

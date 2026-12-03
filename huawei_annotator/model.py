@@ -28,18 +28,26 @@ class RequestBudget:
         self.backend = backend
         self.limit = limit
         self.remaining = limit
+        self._used = 0
         self.lock = Lock()
 
     @property
     def used(self):
         with self.lock:
-            return self.limit - self.remaining
+            return self._used
+
+    @property
+    def exhausted(self):
+        with self.lock:
+            return self.remaining == 0
 
     def complete(self, stage, system, payload, image):
         with self.lock:
             if self.remaining == 0:
                 raise Rejected("budget", "model request budget exhausted")
-            self.remaining -= 1
+            if self.remaining is not None:
+                self.remaining -= 1
+            self._used += 1
         return self.backend.complete(stage, system, payload, image)
 
 

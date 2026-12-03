@@ -41,6 +41,12 @@ def pass_rate(value):
     return rate
 
 
+def request_limit(value):
+    require(value is None or (type(value) is int and value >= 0),
+            "config", "request limits must be null or non-negative integers; 0 means unlimited")
+    return value or None
+
+
 def parser():
     p = argparse.ArgumentParser(description="Resumable multilingual image annotation")
     p.add_argument("--config", default="configs/settings.json", help="runtime/API JSON inside configs/")
@@ -55,7 +61,7 @@ def parser():
         worker.add_argument("--max-retries", type=bounded(0, 8))
         worker.add_argument("--model")
         worker.add_argument("--judge-model")
-        worker.add_argument("--max-requests", type=bounded(1, 1_000_000))
+        worker.add_argument("--max-requests", type=bounded(0, 1_000_000), help="request cap; 0 means unlimited")
         worker.add_argument("--allow-api", action="store_true",
                             help="authorize image/context sharing and API charges")
         worker.add_argument("--fresh", action="store_true", help="require a new output directory")
@@ -69,7 +75,7 @@ def parser():
     cycle = sub.choices["evolve"]
     cycle.add_argument("--max-rounds", type=bounded(2, 100))
     cycle.add_argument("--min-pass-rate", type=pass_rate)
-    cycle.add_argument("--production-max-requests", type=bounded(1, 1_000_000))
+    cycle.add_argument("--production-max-requests", type=bounded(0, 1_000_000), help="production request cap; 0 means unlimited")
     sub.choices["produce"].add_argument("--prompt-bundle")
     validate = sub.add_parser("validate", help="check JSONL structure and references offline")
     validate.add_argument("--run", required=True)
@@ -141,7 +147,7 @@ def annotate(args, settings):
     require(type(retries) is int and 0 <= retries <= 8, "config", "max_retries must be from 0 to 8")
     api["model"] = pick(args, "model", api["model"])
     api["judge_model"] = pick(args, "judge_model", api["judge_model"])
-    max_requests = pick(args, "max_requests", pipeline_settings["max_requests"])
+    max_requests = request_limit(pick(args, "max_requests", pipeline_settings["max_requests"]))
     controls = {name: load_control(name)["version"] for name in ("taxonomy", "scoring", "prompts")}
     digests = {name: sha256((CONFIG_DIR / f"{name}.json").read_bytes()).hexdigest() for name in controls}
     config = {"command": args.command, "images": images.relative_to(PROJECT).as_posix(),
@@ -161,9 +167,7 @@ def annotate(args, settings):
         if args.command == "seed":
             paths = seed_sample(paths, sample_size, seed)
         else:
-            production_requests = pick(args, "production_max_requests", pipeline_settings["production_max_requests"])
-            require(max_requests is not None and production_requests is not None,
-                    "budget", "evolve requires both request budgets")
+            production_requests = request_limit(pick(args, "production_max_requests", pipeline_settings["production_max_requests"]))
             evolution_settings = EvolutionConfig(
                 sample_size, pick(args, "max_rounds", pipeline_settings["max_rounds"]), seed, few_shot,
                 pick(args, "min_pass_rate", pipeline_settings["min_pass_rate"]), max_requests,
