@@ -29,6 +29,7 @@ while (($#)); do
       cat <<'EOF'
 用法：
   bash start.sh                         # 交互式启动
+  bash start.sh --interactive --action export  # 直接进入检查点展示报告向导
   bash start.sh --check-env             # 检查解释器和华为 SDK
   bash scripts/run.sh --allow-api
   bash scripts/run.sh --mode validate --run output/RUN_NAME

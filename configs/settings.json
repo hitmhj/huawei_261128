@@ -15,7 +15,7 @@
     "max_rounds": 3,
     "min_pass_rate": 1.0,
     "max_requests": null,
-    "production_max_requests": 10000
+    "production_max_requests": null
   },
   "api": {
     "model": "gpt-6.1-sol",

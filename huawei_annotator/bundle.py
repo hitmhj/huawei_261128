@@ -5,7 +5,7 @@ from hashlib import sha256
 from .prompts import ADVICE, LESSON_HEADER, PROMPTS
 from .schema import SCORING, STAGES, keys, parse_json, require, sample_id, string
 
-BUNDLE_VERSION = 7
+BUNDLE_VERSION = 8
 
 
 def choose(samples, count):
@@ -114,7 +114,7 @@ def load_bundle(path):
     keys(bundle, {"version", "prompts", "examples", "error_counts", "scoring"})
     require(bundle["scoring"] == SCORING, "bundle", "prompt bundle scoring rubric differs from configs/scoring.json")
     require(type(bundle["version"]) is int and bundle["version"] == BUNDLE_VERSION,
-            "bundle", "unsupported prompt bundle version; run seed with the current evidence gate")
+            "bundle", "unsupported prompt bundle version; regenerate seed with the current source-text rules")
     keys(bundle["prompts"], set(PROMPTS))
     keys(bundle["examples"], set(STAGES))
     validate_lesson_counts(bundle["error_counts"])

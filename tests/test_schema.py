@@ -1,13 +1,13 @@
 from collections import Counter
 import unittest
 
-from huawei_annotator.schema import DOMAINS, Invalid, parse_json, validate_links, validate_row
+from huawei_annotator.schema import DOMAINS, Invalid, parse_json, validate_links, validate_proposition_source, validate_row
 
 SID = "example.png"
 META = {"sample_id": SID, "lang": {"src": ["fr", "zh-Hant"], "tgt": "zh"},
         "domain": "Chart/Bar_Line"}
 MACRO = {"sample_id": SID, "macro_id": "M1", "src": "", "tgt": "", "ps": "两条曲线相交。"}
-PROP = {"sample_id": SID, "macro_id": "M1", "pros_id": "P1", "src": "Two curves cross.",
+PROP = {"sample_id": SID, "macro_id": "M1", "pros_id": "P1", "src": "",
         "tgt": "两条曲线相交。", "summary_required": True, "interp_score": 4, "tags": []}
 ADD = {"sample_id": SID, "macro_id": "M1", "pros_id": None, "add_id": "A1", "output": "图外术语定义。"}
 
@@ -17,6 +17,32 @@ def tables():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_visual_fact_keeps_src_empty(self):
+        validate_links(tables())
+        records = tables()
+        records["propositions"] = [{**PROP, "src": "Two curves cross."}]
+        with self.assertRaisesRegex(Invalid, "textless macro"):
+            validate_links(records)
+
+    def test_text_proposition_keeps_original_language_and_real_english(self):
+        block = {**MACRO, "src": "메뉴\nSamsung", "tgt": "菜单／三星", "ps": ""}
+        for source in ("메뉴", "Samsung"):
+            validate_proposition_source({**PROP, "src": source}, block)
+        for source in ("A menu is visible.", "Menu", "一个菜单"):
+            with self.assertRaises(Invalid):
+                validate_proposition_source({**PROP, "src": source}, block)
+        with self.assertRaisesRegex(Invalid, "parent macro's ps"):
+            validate_proposition_source(PROP, block)
+
+    def test_cross_block_sources_use_original_excerpts(self):
+        block = {**MACRO, "src": "Open at 9.", "tgt": "9 点开放。"}
+        related = {**MACRO, "src": "Except Sunday.", "tgt": "星期日除外。"}
+        validate_proposition_source({**PROP, "src": "Open at 9.\nExcept Sunday."}, block, [related])
+        with self.assertRaises(Invalid):
+            validate_proposition_source({**PROP, "src": "Open at 9 except Sunday."}, block, [related])
+        with self.assertRaises(Invalid):
+            validate_proposition_source({**PROP, "src": "Except Sunday."}, block, [related])
+
     def test_taxonomy(self):
         self.assertEqual(Counter(s.split("/")[0] for s in DOMAINS),
                          {"Scene": 3, "Document": 3, "Table": 3, "Chart": 3, "Infographic": 2, "Academic": 2})

@@ -376,7 +376,11 @@ function macroCard(row, proposition) {
   if (proposition) head.append(make('span','score',`重要度 ${proposition.interp_score}`));
   card.append(head);
   const pair = make('div','text-pair');
-  pair.append(textBlock('原文',row.src), textBlock('译文',row.tgt));
+  if (row.src) {
+    pair.append(textBlock('原文',row.src), textBlock('译文',row.tgt));
+  } else if (proposition) {
+    pair.append(textBlock('视觉事实',row.tgt));
+  }
   if (row.ps) pair.append(textBlock('视觉描述',row.ps));
   card.append(pair);
   if (proposition) {

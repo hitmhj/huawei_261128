@@ -1,6 +1,7 @@
 """Strict JSON and dataset schema, independent of the model SDK."""
 import json
 import re
+import unicodedata
 from pathlib import PurePosixPath
 
 from .config import load_control
@@ -110,8 +111,8 @@ def validate_row(stage, row):
                 "fields", "provide paired src/tgt, or ps for a textless block")
     elif stage == "propositions":
         identifier(row["pros_id"], "pros_id", "P")
-        for field in ("src", "tgt"):
-            string(row[field], field)
+        string(row["src"], "src", empty=True)
+        string(row["tgt"], "tgt")
         require(type(row["summary_required"]) is bool, "scoring",
                 "summary_required must be a boolean")
         low, high = SCORING["interp_score"]["range"]
@@ -128,9 +129,26 @@ def validate_row(stage, row):
         string(row["output"], "output")
 
 
+def validate_proposition_source(row, block, related=()):
+    """Keep image-text excerpts separate from facts grounded in the parent's ps."""
+    if not row["src"]:
+        require(bool(block["ps"]), "source", "a visual proposition needs its parent macro's ps")
+        return
+    require(bool(block["src"]), "source", "a textless macro cannot supply a nonempty proposition src")
+    normalize = lambda value: unicodedata.normalize("NFC", " ".join(value.split()))
+    fragments = [normalize(line) for line in row["src"].splitlines() if line.strip()]
+    parent = normalize(block["src"])
+    sources = [normalize(item["src"]) for item in (block, *related) if item["src"]]
+    require(any(fragment in parent for fragment in fragments), "source",
+            "proposition src must contain an original-text excerpt from its parent macro")
+    require(all(any(fragment in source for source in sources) for fragment in fragments), "source",
+            "each src line must be an original-text excerpt; preserve language, words and punctuation")
+
+
 def validate_links(tables):
     """Validate published rows, even when some samples did not pass all gates."""
-    meta, macros, props, adds = set(), set(), {}, set()
+    meta, macros, props, adds = set(), {}, {}, set()
+    macro_sources = {}
     prop_macros, prop_samples = set(), set()
     for stage in STAGES:
         for row in tables[stage]:
@@ -144,10 +162,12 @@ def validate_links(tables):
             require(sid in meta, "references", "missing metadata for a child row")
             if stage == "macro_blocks":
                 require(parent not in macros, "ids", "duplicate macro_id within a sample")
-                macros.add(parent)
+                macros[parent] = row
+                macro_sources.setdefault(sid, []).append(row)
                 continue
             require(parent in macros, "references", "missing macro for a child row")
             if stage == "propositions":
+                validate_proposition_source(row, macros[parent], macro_sources[sid])
                 key = (sid, row["pros_id"])
                 require(key not in props, "ids", "duplicate pros_id within a sample")
                 props[key] = row["macro_id"]

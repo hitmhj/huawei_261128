@@ -72,6 +72,44 @@ def validate_api(api):
         require(type(api[key]) is int and api[key] > 0, "config", f"api.{key} 必须是正整数")
 
 
+def checkpoint_path(value):
+    path = inside_project(value)
+    require(path.is_dir() and (path / "checkpoints").is_dir(), "path",
+            "请选择含 checkpoints 的轮次或 production 目录")
+    return path
+
+
+def report_path(value):
+    path = inside_project(value)
+    require(path.suffix.lower() in {".html", ".htm", ".txt"}, "path", "报告文件后缀应为 .html 或 .txt")
+    return path
+
+
+def export_report(config):
+    from export_checkpoints_html import main as export_checkpoints
+
+    settings = load_settings(config)["pipeline"]
+    default_run = output_path(settings["run_name"], settings["output_root"]) / "round_01"
+    print("导出已完成的检查点，筛选条件和保存位置由下列选项确定。")
+    run = confirm_path("检查点结果目录", str(default_run), checkpoint_path)
+    images = confirm_path("图片根目录", settings["image_dir"], inside_project)
+    as_text = yes_no("是否使用 TXT 后缀，方便复制到本机保存为 HTML？")
+    default_output = images / ("checkpoint_preview.txt" if as_text else "checkpoint_preview.html")
+    output = confirm_path("报告文件", str(default_output), report_path)
+    require_additional = yes_no("是否要求额外信息阶段也已完成（四阶段完整）？", False)
+    interval = number("定时导出间隔秒数（0 表示仅导出一次）", 0, 0, 86400)
+    args = ["--run", str(run), "--images", str(images), "--output", str(output)]
+    if require_additional:
+        args.append("--require-additional")
+    if interval:
+        args.extend(["--watch", str(interval)])
+    print("导出命令：" + shlex.join([sys.executable, "export_checkpoints_html.py", *args]))
+    if not yes_no("确认生成展示报告？"):
+        print("已取消。")
+        return 0
+    return export_checkpoints(args)
+
+
 def launch(config):
     settings = load_settings(config)
     pipeline, api = settings["pipeline"], settings["api"]
@@ -166,13 +204,19 @@ def launch(config):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="华为标注管线交互启动")
     parser.add_argument("--config", default="configs/settings.json")
+    parser.add_argument("--action", choices=("annotate", "export"), help="直接进入标注或检查点报告向导")
     args = parser.parse_args(argv)
     try:
+        action = args.action
+        if action is None:
+            action = "export" if yes_no("是否从已有检查点导出 HTML/TXT 展示报告？", False) else "annotate"
+        if action == "export":
+            return export_report(args.config)
         return launch(args.config)
     except (EOFError, KeyboardInterrupt):
         print("\n交互已中止。")
         return 130
-    except (Invalid, OSError, ValueError, TypeError) as exc:
+    except (Invalid, OSError, ValueError, TypeError, ImportError) as exc:
         print(f"启动检查失败：{exc}", file=sys.stderr)
         return 1
 

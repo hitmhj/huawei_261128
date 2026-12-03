@@ -9,6 +9,47 @@
 - 手把手教程：[MANUAL.md](MANUAL.md)
 
 
+## 统一交互入口
+
+```bash
+bash start.sh
+```
+
+入口首先询问“是否从已有检查点导出 HTML/TXT 展示报告？”。回车或 n 进入标注向导，y 进入已有产物的展示报告向导。
+
+标注向导中，试标/迭代和全量生产的 API 调用次数上限默认均为 0，表示不限制。配置中的 `max_requests` 和 `production_max_requests` 均可填写 `null` 或 `0`。有限的调用次数上限仍可按需设置。
+
+展示报告向导会询问检查点目录、图片根目录、HTML/TXT 后缀、输出位置、三阶段/四阶段完整筛选及定时更新间隔。默认筛选元数据、粗块和原子命题均已通过的图片，额外信息完成时一并展示。报告保存标注文字，通过相对路径读取原图。TXT 后缀便于平台复制下载，本机可用 VS Code 另存为 HTML。
+
+例如图片目录选择 `image/261202` 时，报告默认保存在 `image/261202/checkpoint_preview.txt`，本机保存为 `261202/checkpoint_preview.html`，与各数据集文件夹同级。定时更新填 15 表示每 15 秒读取检查点并更新展示文件，填 0 表示导出一次。
+
+可以直接进入报告向导。
+
+```bash
+bash start.sh --interactive --action export
+```
+
+根目录同时提供单文件 `export_checkpoints_html.py`，支持命令行导出。
+
+```bash
+python export_checkpoints_html.py \
+  --run output/261202_0/evolve_01/round_01 \
+  --images image/261202 \
+  --output image/261202/checkpoint_preview.txt
+```
+
+该导出入口读取已有检查点和运行清单，写入独立的展示文件。标注任务可以同时继续运行，展示功能使用 Python 标准库。
+
+## 原文与视觉事实的来源规则
+
+粗块的 `src` 逐字保留原图文字及原语种，`tgt` 为对应中文，`ps` 保存中文视觉描述。纯视觉粗块的 `src/tgt` 均为空。
+
+文字命题的 `src` 使用上游粗块原文摘录，每一非空行对应连续原文片段，至少一行来自当前主块。跨块限定用换行连接原文片段。程序检查来源，避免将韩文替换为英文解释或把视觉描述写入原文。实际出现在图中的英文品牌、型号和多语种文字可以正常保留。
+
+视觉命题的 `src` 为空字符串，`tgt` 保存受主块 `ps` 支持的中文视觉事实，页面显示为“视觉事实”。原子命题 JSON 字段保持现有结构。
+
+本版 Prompt 控制版本为 2，冻结包版本为 8。升级来源规则后，使用新的输出目录重新试标并生成 Prompt 包。已有 JSON 可以继续用检查点展示入口查看，新规则产生的标注与旧包通过版本和配置指纹区分。粗块转写是否忠于原图仍由视觉质检核验。
+
 ## Linux 交互式启动
 
 ```bash
@@ -43,7 +84,7 @@ bash start.sh --interactive --config configs/settings.json
 bash start.sh --config configs/settings.json --mode evolve --images image/my_dataset --out batch_01 --allow-api
 ```
 
-配置中的 `max_requests: null` 或 `0` 表示试标/迭代 API 调用次数不限制。`production_max_requests` 也支持 `null` 或 `0`，按需设置全量生产上限。交互输入 `0`、命令行参数 `--max-requests 0` 或 `--production-max-requests 0` 同样表示不限制。默认试标/迭代不限次数，全量默认 10000 次。有限的 API 调用上限包含标注、质检和重试。调用次数按每次进程计数，续跑会重新计数。修改调用次数上限后可以沿用原输出目录续跑，报告中的 `limit: null` 表示不限制，`used` 仍记录已用次数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
+配置中的 `max_requests: null` 或 `0` 表示试标/迭代 API 调用次数不限制。`production_max_requests` 也支持 `null` 或 `0`，按需设置全量生产上限。交互输入 `0`、命令行参数 `--max-requests 0` 或 `--production-max-requests 0` 同样表示不限制。默认试标/迭代和全量生产均不限调用次数。有限的 API 调用上限包含标注、质检和重试。调用次数按每次进程计数，续跑会重新计数。修改调用次数上限后可以沿用原输出目录续跑，报告中的 `limit: null` 表示不限制，`used` 仍记录已用次数。修改图片、模型、Prompt、量表、运行模式或阈值时应选新运行目录。一次运行目录同时只启动一个进程。
 
 ## 1. 功能
 
@@ -124,7 +165,7 @@ bash -n scripts/run.sh
     "max_rounds": 3,
     "min_pass_rate": 1.0,
     "max_requests": null,
-    "production_max_requests": 10000
+    "production_max_requests": null
   },
   "api": {
     "model": "gpt-6.1-sol",

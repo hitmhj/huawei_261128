@@ -11,9 +11,25 @@ from huawei_annotator.schema import Invalid
 class LauncherTests(unittest.TestCase):
     def test_default_always_uses_single_settings_file(self):
         with patch.object(launcher, "launch", return_value=0) as launch, \
+                patch("builtins.input", return_value="n"), \
                 patch.object(Path, "exists", return_value=True):
             self.assertEqual(launcher.main([]), 0)
         launch.assert_called_once_with("configs/settings.json")
+
+    def test_export_action_skips_annotation(self):
+        with patch.object(launcher, "launch") as annotate, \
+                patch.object(launcher, "export_report", return_value=0) as report:
+            self.assertEqual(launcher.main(["--action", "export"]), 0)
+        annotate.assert_not_called()
+        report.assert_called_once_with("configs/settings.json")
+
+    def test_start_menu_can_choose_checkpoint_export(self):
+        with patch("builtins.input", return_value="y"), \
+                patch.object(launcher, "launch") as annotate, \
+                patch.object(launcher, "export_report", return_value=0) as report:
+            self.assertEqual(launcher.main([]), 0)
+        annotate.assert_not_called()
+        report.assert_called_once_with("configs/settings.json")
 
     def setUp(self):
         self.settings = deepcopy(load_control("settings"))

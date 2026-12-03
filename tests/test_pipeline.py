@@ -50,7 +50,7 @@ class FakeModel:
                                           "summary_required": True, "interp_score": 4, "tags": ["Core"]}]}
             if "coverage_feedback" in payload:
                 assert data["related_blocks"][0]["macro_id"] == "M2"
-                return {"propositions": [{"src": "Open at 9 except Sunday.", "tgt": "除星期日外，9 点开放。",
+                return {"propositions": [{"src": "Open at 9.\nExcept Sunday.", "tgt": "除星期日外，9 点开放。",
                                           "summary_required": True, "interp_score": 4, "tags": ["Strict_Num", "Strict_Neg_Logic"]}]}
             b = data["macro_block"]
             return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "summary_required": True, "interp_score": 4, "tags": []}]}
@@ -183,6 +183,8 @@ class OfflinePipelineTests(unittest.TestCase):
         class UnsupportedNumber(FakeModel):
             def complete(self, stage, system, payload, image):
                 data = payload["input"]
+                if stage == "macro_blocks":
+                    return {"macro_blocks": [{"src": "7", "tgt": "7", "ps": ""}, BLOCKS["macro_blocks"][1]]}
                 if stage == "propositions" and data["macro_block"]["macro_id"] == "M1":
                     value = "标牌上的数字 7" if "coverage_feedback" in payload else "7 是 2 号线"
                     self.calls[(stage, "M1")] += 1
@@ -209,12 +211,13 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(lessons["error_counts"]["propositions"]["unsupported"], 1)
         self.assertIn("证据不足则中性转录", apply_lessons(lessons)["propositions"])
         bundle = freeze(samples, 1, lessons=lessons)
-        self.assertEqual(bundle["version"], 7)
+        self.assertEqual(bundle["version"], 8)
         self.assertNotIn("2 号线", str(bundle["examples"]))
         old = target / "old.json"
-        write_json(old, {**bundle, "version": 1})
-        with self.assertRaisesRegex(Invalid, "unsupported prompt bundle version"):
-            load_bundle(old)
+        for version in (1, 7):
+            write_json(old, {**bundle, "version": version})
+            with self.assertRaisesRegex(Invalid, "unsupported prompt bundle version"):
+                load_bundle(old)
 
     def test_missing_review_blocks_seed_but_retains_lessons(self):
         class IncompleteJudge(FakeModel):

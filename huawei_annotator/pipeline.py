@@ -13,7 +13,7 @@ from .checkpoints import (RunStore, append_jsonl, common_image_root, relative_sa
 from .model import Model, Rejected, VISION_STAGES
 from .prompts import ADVICE
 from .schema import (Invalid, MEDIA, SCORING, STAGES, keys, require, rows, sample_id,
-                     string, validate_links, validate_row)
+                     string, validate_links, validate_proposition_source, validate_row)
 from .viewer import STAGE_LABELS, build_viewer, make_context
 
 STATUS_LABELS = {
@@ -328,6 +328,7 @@ class Pipeline:
                 keys(item, {"src", "tgt", "summary_required", "interp_score", "tags"})
                 validate_row("propositions", {"sample_id": s.sid, "macro_id": mid,
                                                "pros_id": f"P{i}", **item})
+                validate_proposition_source(item, block, related)
             return result
 
         data = {"metadata": s.data("metadata")[0], "macro_block": block,
@@ -342,7 +343,7 @@ class Pipeline:
             raw = [{"macro_id": mid, **prop} for mid, props in candidates.items() for prop in props]
             result = [{"sample_id": s.sid, "pros_id": f"P{i}", **prop}
                       for i, prop in enumerate(raw, 1)]
-            data = {"macro_blocks": list(blocks.values()),
+            data = {"metadata": s.data("metadata")[0], "macro_blocks": list(blocks.values()),
                     "propositions": [no_sample_id(row) for row in result]}
             issues = self.ask(s, "coverage", data,
                               lambda value: parse_review(value, blocks, kinds=("coverage", "unsupported")))
