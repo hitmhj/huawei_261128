@@ -2,6 +2,8 @@
 
 多语种图片到中文的四阶段自动标注管线。项目只调用华为 `hm_aigc` 接口，固定使用 `gpt-6.1-sol`。适用于任意安装了 Python 3.10 或以上和公司 `hmwrangler` 模块的 Linux 服务器。
 
+全部阶段的完整初始 Prompt、纠错规则和评分量表见 [标注 Prompt 与评分量表](PROMPTS_AND_SCORING.md)。
+
 - GitHub：`https://github.com/hitmhj/huawei_261128`
 - 模型：`gpt-6.1-sol`
 - 统一入口：`scripts/run.sh`
