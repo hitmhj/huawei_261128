@@ -6,7 +6,7 @@ from typing import Protocol
 
 from .schema import Invalid, MEDIA
 
-JUDGE_STAGES = {"macro_review", "transcription_review", "coverage"}
+JUDGE_STAGES = {"summary_review", "macro_review", "transcription_review", "coverage"}
 VISION_STAGES = {"metadata", "macro_blocks", "macro_repair", "propositions"} | JUDGE_STAGES
 
 

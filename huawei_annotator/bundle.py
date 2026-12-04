@@ -5,7 +5,7 @@ from hashlib import sha256
 from .prompts import ADVICE, LESSON_HEADER, PROMPTS
 from .schema import SCORING, STAGES, keys, parse_json, require, sample_id, string
 
-BUNDLE_VERSION = 8
+BUNDLE_VERSION = 10
 
 
 def choose(samples, count):
@@ -34,7 +34,7 @@ def demonstrations(s):
     props = s.data("propositions")
     extras = s.data("additional_info")
     strip = lambda data, *fields: {k: v for k, v in data.items() if k not in fields}
-    candidate = next((p for p in props if p["summary_required"]), props[0])
+    candidate = max(props, key=lambda p: p["interp_score"])
     mid = candidate["macro_id"]
     block = next(b for b in blocks if b["macro_id"] == mid)
     return {

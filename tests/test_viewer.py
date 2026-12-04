@@ -23,7 +23,7 @@ class ViewerTests(unittest.TestCase):
         write_json(output / "manifest.json", {"sample_ids": [sid]})
         write_jsonl(output / "metadata.jsonl", [{
             "sample_id": sid, "lang": {"src": ["en"], "tgt": "zh"},
-            "domain": "Scene/Menu_Retail",
+            "domain": "Scene/Menu_Retail", "summary": "图中是一份菜单，标价为 7 美元。",
         }])
         write_jsonl(output / "macro_blocks.jsonl", [{
             "sample_id": sid, "macro_id": "M1", "src": "Price 7 USD",
@@ -31,7 +31,7 @@ class ViewerTests(unittest.TestCase):
         }])
         write_jsonl(output / "propositions.jsonl", [{
             "sample_id": sid, "macro_id": "M1", "pros_id": "P1",
-            "src": "Price 7 USD", "tgt": "价格 7 美元", "summary_required": True,
+            "src": "Price 7 USD", "tgt": "价格 7 美元",
             "interp_score": 4, "tags": ["Strict_Num", "Strict_Unit"],
         }])
         write_jsonl(output / "additional_info.jsonl", [])
@@ -44,7 +44,8 @@ class ViewerTests(unittest.TestCase):
         self.assertIn(sid, html)
         self.assertIn("gpt-6.1-sol", html)
         self.assertIn("gpt-6.1-judge", html)
-        self.assertIn("摘要必保", html)
+        self.assertIn("图中是一份菜单，标价为 7 美元。", html)
+        self.assertNotIn("摘要必保", html)
         self.assertIn("Strict_Num", html)
         self.assertTrue((output / "viewer_manifest.json").is_file())
         data = json.loads((output / "viewer_manifest.json").read_text(encoding="utf-8"))

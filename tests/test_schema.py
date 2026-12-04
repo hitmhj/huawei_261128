@@ -5,10 +5,10 @@ from huawei_annotator.schema import DOMAINS, Invalid, parse_json, validate_links
 
 SID = "example.png"
 META = {"sample_id": SID, "lang": {"src": ["fr", "zh-Hant"], "tgt": "zh"},
-        "domain": "Chart/Bar_Line"}
+        "domain": "Chart/Bar_Line", "summary": "图中是一张柱状图，比较两个季度的数值。"}
 MACRO = {"sample_id": SID, "macro_id": "M1", "src": "", "tgt": "", "ps": "两条曲线相交。"}
 PROP = {"sample_id": SID, "macro_id": "M1", "pros_id": "P1", "src": "",
-        "tgt": "两条曲线相交。", "summary_required": True, "interp_score": 4, "tags": []}
+        "tgt": "两条曲线相交。", "interp_score": 4, "tags": []}
 ADD = {"sample_id": SID, "macro_id": "M1", "pros_id": None, "add_id": "A1", "output": "图外术语定义。"}
 
 
@@ -58,15 +58,40 @@ class SchemaTests(unittest.TestCase):
         for tags in (["Core"], ["Detail"], ["Strict_Num", "Strict_Num"], ["wrong"], [{}]):
             with self.subTest(tags=tags), self.assertRaisesRegex(Invalid, "red-line"):
                 validate_row("propositions", {**PROP, "tags": tags})
-        for value in (1, "true", None):
-            with self.subTest(summary_required=value), self.assertRaisesRegex(Invalid, "summary_required"):
-                validate_row("propositions", {**PROP, "summary_required": value})
+        with self.assertRaisesRegex(Invalid, "fields"):
+            validate_row("propositions", {**PROP, "summary_required": True})
         for value in (True, 0, 6, 4.0, "4"):
             with self.subTest(interp_score=value), self.assertRaisesRegex(Invalid, "interp_score"):
                 validate_row("propositions", {**PROP, "interp_score": value})
         for src in (["EN", "en"], ["und", "fr"], [], ["English"]):
             with self.assertRaises(Invalid):
                 validate_row("metadata", {**META, "lang": {"src": src, "tgt": "zh"}})
+
+    def test_summary_must_be_one_unlabeled_paragraph(self):
+        validate_row("metadata", META)
+        for value in ("", "   ", "第一行\n第二行", "摘要：图中是一张柱状图。", "总结 图中是一张柱状图。", 7):
+            with self.subTest(summary=value), self.assertRaises(Invalid):
+                validate_row("metadata", {**META, "summary": value})
+
+    def test_translation_must_stay_bare_and_keep_punctuation(self):
+        macro = {"sample_id": SID, "macro_id": "M1", "src": "I have a apple.", "tgt": "我有一个苹果。", "ps": ""}
+        validate_row("macro_blocks", macro)
+        validate_row("macro_blocks", {**macro, "src": "Open 9-18", "tgt": "营业时间 9-18"})
+        validate_row("macro_blocks", {**macro, "src": "Chinese", "tgt": "中文"})
+        for tgt in ("对应的译文是：我有一个苹果。", "译文：我有一个苹果。", "译文是我有一个苹果。",
+                    "翻译为：我有一个苹果。", "Translation: 我有一个苹果。"):
+            with self.subTest(tgt=tgt), self.assertRaisesRegex(Invalid, "only the translation"):
+                validate_row("macro_blocks", {**macro, "tgt": tgt})
+        for src, tgt in (("Open 9-18", "营业时间 9-18。"), ("Open 9-18", "营业时间 9-18！"), ("7", "数字 7；")):
+            with self.subTest(tgt=tgt), self.assertRaisesRegex(Invalid, "sentence-final punctuation"):
+                validate_row("macro_blocks", {**macro, "src": src, "tgt": tgt})
+        prop = {**PROP, "src": "Open 9-18", "tgt": "营业时间 9-18"}
+        validate_row("propositions", prop)
+        with self.assertRaisesRegex(Invalid, "sentence-final punctuation"):
+            validate_row("propositions", {**prop, "tgt": "营业时间 9-18。"})
+        with self.assertRaisesRegex(Invalid, "only the translation"):
+            validate_row("propositions", {**prop, "tgt": "译文：营业时间 9-18"})
+        validate_row("propositions", PROP)
 
     def test_duplicate_and_orphan_keys(self):
         for stage, duplicate in [("metadata", META), ("macro_blocks", MACRO),

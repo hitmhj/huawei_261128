@@ -12,7 +12,8 @@ from huawei_annotator.pipeline import Pipeline, Sample, discover, parse_review, 
 from huawei_annotator.prompts import PROMPTS
 from huawei_annotator.schema import Invalid, STAGES
 
-META = {"lang": {"src": ["en", "ja"], "tgt": "zh"}, "domain": "Scene/Sign_Notice"}
+META = {"lang": {"src": ["en", "ja"], "tgt": "zh"}, "domain": "Scene/Sign_Notice",
+        "summary": "图中是一张菜单，标价为 7 美元。"}
 BLOCKS = {"macro_blocks": [{"src": "Open at 9.", "tgt": "9 点开放。", "ps": ""},
                            {"src": "Except Sunday.", "tgt": "星期日除外。", "ps": ""}]}
 
@@ -40,6 +41,8 @@ class FakeModel:
             if image.name == "broken.JPG" or n == 1:
                 return {**META, "domain": "Unknown"}
             return META
+        if stage == "summary_review":
+            return {"issues": []}
         if stage == "macro_blocks":
             return BLOCKS
         if stage == "macro_review":
@@ -47,13 +50,13 @@ class FakeModel:
         if stage == "propositions":
             if mid == "M1" and n == 1:
                 return {"propositions": [{"src": "Open at 9.", "tgt": "9 点开放。",
-                                          "summary_required": True, "interp_score": 4, "tags": ["Core"]}]}
+                                          "interp_score": 4, "tags": ["Core"]}]}
             if "coverage_feedback" in payload:
                 assert data["related_blocks"][0]["macro_id"] == "M2"
                 return {"propositions": [{"src": "Open at 9.\nExcept Sunday.", "tgt": "除星期日外，9 点开放。",
-                                          "summary_required": True, "interp_score": 4, "tags": ["Strict_Num", "Strict_Neg_Logic"]}]}
+                                          "interp_score": 4, "tags": ["Strict_Num", "Strict_Neg_Logic"]}]}
             b = data["macro_block"]
-            return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "summary_required": True, "interp_score": 4, "tags": []}]}
+            return {"propositions": [{"src": b["src"], "tgt": b["tgt"], "interp_score": 4, "tags": []}]}
         if stage == "coverage":
             if "星期日" not in data["propositions"][0]["tgt"]:
                 return {"reviewed_macro_ids": ["M1", "M2"], "issues": [{"macro_id": "M1", "related_macro_ids": ["M2"], "kind": "coverage", "reason": "遗漏例外"}]}
@@ -188,7 +191,7 @@ class OfflinePipelineTests(unittest.TestCase):
                 if stage == "propositions" and data["macro_block"]["macro_id"] == "M1":
                     value = "标牌上的数字 7" if "coverage_feedback" in payload else "7 是 2 号线"
                     self.calls[(stage, "M1")] += 1
-                    return {"propositions": [{"src": "7", "tgt": value, "summary_required": True, "interp_score": 4, "tags": ["Strict_Num"]}]}
+                    return {"propositions": [{"src": "7", "tgt": value, "interp_score": 4, "tags": ["Strict_Num"]}]}
                 if stage == "coverage":
                     assert image is not None and image.name == "good.png"
                     issues = []
@@ -211,13 +214,131 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(lessons["error_counts"]["propositions"]["unsupported"], 1)
         self.assertIn("证据不足则中性转录", apply_lessons(lessons)["propositions"])
         bundle = freeze(samples, 1, lessons=lessons)
-        self.assertEqual(bundle["version"], 8)
+        self.assertEqual(bundle["version"], 10)
         self.assertNotIn("2 号线", str(bundle["examples"]))
         old = target / "old.json"
-        for version in (1, 7):
+        for version in (1, 7, 8, 9):
             write_json(old, {**bundle, "version": version})
             with self.assertRaisesRegex(Invalid, "unsupported prompt bundle version"):
                 load_bundle(old)
+
+    def test_summary_review_only_rejects_unsupported_extra_information(self):
+        class Fabricated(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "metadata":
+                    self.calls[("metadata", "good.png", None)] += 1
+                    summary = ("该店成立于 1998 年，主打本地菜。" if self.calls[("metadata", "good.png", None)] == 1
+                               else "图中是一块标牌，写明 9 点开放，星期日除外。")
+                    return {**META, "summary": summary}
+                if stage == "summary_review":
+                    self.calls[("summary_review", "good.png", None)] += 1
+                    summary = payload["input"]["metadata"]["summary"]
+                    if "1998" in summary:
+                        return {"issues": [{"quote": "该店成立于 1998 年", "reason": "原图没有任何成立年份信息"}]}
+                    return {"issues": []}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "summary_grounding"
+        model = Fabricated()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("metadata", "good.png", None)], 2)
+        self.assertEqual(model.calls[("summary_review", "good.png", None)], 2)
+        row = json.loads((target / "metadata.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertNotIn("1998", row["summary"])
+        self.assertEqual(collect_lessons(samples)["error_counts"]["metadata"]["summary_grounding"], 1)
+
+    def test_summary_review_quote_must_come_from_the_summary(self):
+        class BadQuote(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "summary_review":
+                    self.calls[("summary_review", "good.png", None)] += 1
+                    if self.calls[("summary_review", "good.png", None)] == 1:
+                        return {"issues": [{"quote": "摘要里没有这句话", "reason": "无依据"}]}
+                    return {"issues": []}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "summary_quote"
+        model = BadQuote()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("summary_review", "good.png", None)], 2)
+        self.assertIn("metadata", samples[0].records)
+        self.assertEqual(collect_lessons(samples)["error_counts"]["summary_review"]["references"], 1)
+
+    def test_unresolved_summary_blocks_every_downstream_stage(self):
+        class AlwaysFabricated(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "summary_review":
+                    return {"issues": [{"quote": META["summary"], "reason": "原图没有这些内容"}]}
+                return super().complete(stage, system, payload, image)
+
+        s = Sample(self.images / "good.png")
+        pipeline = Pipeline(AlwaysFabricated(), PROMPTS, {}, retries=1)
+        for stage in STAGES:
+            pipeline.apply(stage, s)
+        self.assertNotIn("metadata", s.records)
+        self.assertNotIn("propositions", s.records)
+        failed = next(event for event in s.events if event["status"] == "failed")
+        self.assertEqual(failed["code"], "summary_grounding")
+        self.assertEqual(s.events[-1]["status"], "blocked")
+
+    def test_summary_style_is_not_reviewed_by_the_program(self):
+        class OddStyle(FakeModel):
+            def complete(self, stage, system, payload, image):
+                if stage == "metadata":
+                    return {**META, "summary": "图中是一块标牌 9 点开放"}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "summary_style"
+        model = OddStyle()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("summary_review", "good.png", None)], 1)
+        self.assertEqual(samples[0].records["metadata"][0]["summary"], "图中是一块标牌 9 点开放")
+
+    def test_translation_gate_retries_before_publishing(self):
+        class ExtraWords(FakeModel):
+            def complete(self, stage, system, payload, image):
+                key = ("propositions", "good.png", "M1")
+                if stage == "propositions" and payload["input"]["macro_block"]["macro_id"] == "M1":
+                    self.calls[key] += 1
+                    tgt = "对应的译文是：9 点开放。" if self.calls[key] == 1 else "9 点开放。"
+                    return {"propositions": [{"src": "Open at 9.", "tgt": tgt, "interp_score": 4, "tags": []}]}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "translation_gate"
+        model = ExtraWords()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("propositions", "good.png", "M1")], 3)
+        self.assertNotIn("对应的译文是", (target / "propositions.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(collect_lessons(samples)["error_counts"]["propositions"]["translation_extra"], 1)
+
+    def test_translation_review_kind_triggers_proposition_repair(self):
+        class MissingPunctuation(FakeModel):
+            def complete(self, stage, system, payload, image):
+                data = payload["input"]
+                if stage == "propositions" and data["macro_block"]["macro_id"] == "M1":
+                    self.calls[("propositions", "good.png", "M1")] += 1
+                    tgt = "9 点开放。" if "coverage_feedback" in payload else "9 点开放"
+                    return {"propositions": [{"src": "Open at 9.", "tgt": tgt, "interp_score": 4, "tags": []}]}
+                if stage == "coverage":
+                    issues = []
+                    if data["propositions"][0]["tgt"] == "9 点开放":
+                        issues.append({"macro_id": "M1", "related_macro_ids": [],
+                                       "kind": "translation", "reason": "译文缺少与原文对应的句末标点"})
+                    return {"reviewed_macro_ids": ["M1", "M2"], "issues": issues}
+                return super().complete(stage, system, payload, image)
+
+        target = self.root / "translation_review"
+        model = MissingPunctuation()
+        samples = run([self.images / "good.png"], target, Pipeline(model, PROMPTS, {}, retries=1),
+                      workers=1, config={}, progress=lambda _: None)
+        self.assertEqual(model.calls[("propositions", "good.png", "M1")], 2)
+        self.assertIn("propositions", samples[0].records)
+        self.assertEqual(samples[0].records["propositions"][0]["tgt"], "9 点开放。")
+        self.assertEqual(collect_lessons(samples)["error_counts"]["propositions"]["translation"], 1)
 
     def test_missing_review_blocks_seed_but_retains_lessons(self):
         class IncompleteJudge(FakeModel):
@@ -460,6 +581,8 @@ class OfflinePipelineTests(unittest.TestCase):
                 data = payload["input"]
                 if stage == "metadata":
                     return META
+                if stage == "summary_review":
+                    return {"issues": []}
                 if stage == "macro_blocks":
                     return {"macro_blocks": [{"src": "밝기/색깔", "tgt": "亮度／颜色", "ps": "左侧黑键"},
                                              {"src": "온도", "tgt": "温度", "ps": "右侧按键"}]}
@@ -485,7 +608,7 @@ class OfflinePipelineTests(unittest.TestCase):
                 if stage == "propositions":
                     block = data["macro_block"]
                     assert block["src"] in {"바람 세기", "온도"}
-                    return {"propositions": [{"src": block["src"], "tgt": block["tgt"], "summary_required": True, "interp_score": 4, "tags": []}]}
+                    return {"propositions": [{"src": block["src"], "tgt": block["tgt"], "interp_score": 4, "tags": []}]}
                 if stage == "coverage":
                     return {"reviewed_macro_ids": ["M1", "M2"], "issues": []}
                 if stage == "additional_info":
@@ -553,8 +676,10 @@ class OfflinePipelineTests(unittest.TestCase):
         self.assertEqual(second.calls, {})
         self.assertEqual(validate_output(target), dict(zip(STAGES, [1, 2, 2, 1])))
         prop = json.loads((target / "propositions.jsonl").read_text(encoding="utf-8").splitlines()[0])
-        self.assertIs(type(prop["summary_required"]), bool)
+        self.assertNotIn("summary_required", prop)
         self.assertIn(prop["interp_score"], range(1, 6))
+        meta = json.loads((target / "metadata.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(meta["summary"], META["summary"])
         with self.assertRaisesRegex(Invalid, "configuration changed"):
             run([self.images / "good.png"], target, Pipeline(second, PROMPTS, {}, retries=1),
                 workers=1, config={"changed": True}, progress=lambda _: None, resume=True)

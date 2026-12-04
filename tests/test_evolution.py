@@ -23,7 +23,10 @@ class ToyModel:
         self.calls.append((stage, name, system, payload))
         data = payload["input"]
         if stage == "metadata":
-            return {"lang": {"src": ["en"], "tgt": "zh"}, "domain": "Scene/Sign_Notice"}
+            return {"lang": {"src": ["en"], "tgt": "zh"}, "domain": "Scene/Sign_Notice",
+                    "summary": "图中是一块指示牌，标出 7 号出口。"}
+        if stage == "summary_review":
+            return {"issues": []}
         if stage == "macro_blocks":
             return {"macro_blocks": [{"src": "Exit 7", "tgt": "7 号出口", "ps": ""}]}
         if stage == "macro_review":
@@ -33,7 +36,7 @@ class ToyModel:
         if stage == "macro_repair":
             return {"macro_blocks": data["macro_blocks"]}
         if stage == "propositions":
-            return {"propositions": [{"src": "Exit 7", "tgt": "7 号出口", "summary_required": True, "interp_score": 4, "tags": ["Strict_Num"]}]}
+            return {"propositions": [{"src": "Exit 7", "tgt": "7 号出口", "interp_score": 4, "tags": ["Strict_Num"]}]}
         if stage == "coverage":
             return {"reviewed_macro_ids": ["M1"], "issues": []}
         if stage == "additional_info":
@@ -53,13 +56,13 @@ class EvolutionTests(unittest.TestCase):
         code, out, report = self.execute("unlimited", ToyModel(),
                                          settings=replace(self.config, evolution_requests=None, production_requests=None))
         self.assertEqual(code, 0)
-        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 24})
-        self.assertEqual(report["requests"]["production"], {"limit": None, "used": 30})
+        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 28})
+        self.assertEqual(report["requests"]["production"], {"limit": None, "used": 35})
         self.assertEqual(report["status"], "production_complete")
 
     def test_exact_evolution_limit_can_promote_a_completed_round(self):
         code, out, report = self.execute("exact_limit", ToyModel(),
-                                         settings=replace(self.config, evolution_requests=24))
+                                         settings=replace(self.config, evolution_requests=28))
         self.assertEqual(code, 0)
         self.assertEqual(report["stop_reason"], "quality_threshold")
 
@@ -77,7 +80,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(second, 0)
         report = read_json(target / "evolution.json")
         self.assertEqual(report["status"], "production_complete")
-        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 11})
+        self.assertEqual(report["requests"]["evolution"], {"limit": None, "used": 15})
 
     def test_skip_html_applies_to_every_round_and_production(self):
         target = self.root / "without_html"
@@ -133,7 +136,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(manifest["config"]["reused_sample_ids"], sorted(path.name for path in batches[2]))
         self.assertEqual(validate_output(out / "production"), {"metadata": 7, "macro_blocks": 7,
                                                                "propositions": 7, "additional_info": 0})
-        self.assertEqual(report["requests"]["production"]["used"], 5 * 6)
+        self.assertEqual(report["requests"]["production"]["used"], 5 * 7)
         self.assertEqual(report["production"]["reused"], 2)
         self.assertEqual(model.review_count[bad], 2)
 
@@ -215,6 +218,6 @@ class EvolutionTests(unittest.TestCase):
         ), patch("sys.stderr"), patch("builtins.print"):
             self.assertEqual(main(args), 0)
         report = read_json(out / "evolution.json")
-        self.assertEqual(report["requests"]["evolution"], {"limit": 40, "used": 24})
-        self.assertEqual(report["requests"]["production"], {"limit": 40, "used": 30})
+        self.assertEqual(report["requests"]["evolution"], {"limit": 40, "used": 28})
+        self.assertEqual(report["requests"]["production"], {"limit": 40, "used": 35})
         self.assertEqual(report["production"]["completed"], 7)

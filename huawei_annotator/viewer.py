@@ -14,11 +14,12 @@ STAGE_LABELS = {
     "additional_info": "额外信息",
 }
 STAGE_PROMPTS = {
-    "metadata": ("metadata",),
+    "metadata": ("metadata", "summary_review"),
     "macro_blocks": ("macro_blocks", "macro_review", "transcription_review", "macro_repair"),
     "propositions": ("propositions", "coverage"),
     "additional_info": ("additional_info",),
 }
+JUDGED_STAGES = {"metadata", "macro_blocks", "propositions"}
 
 
 def make_context(prompts, api):
@@ -27,12 +28,12 @@ def make_context(prompts, api):
     stages = {}
     for stage in STAGES:
         used_models = [model]
-        if stage in {"macro_blocks", "propositions"} and judge != model:
+        if stage in JUDGED_STAGES and judge != model:
             used_models.append(judge)
         stages[stage] = {
             "label": STAGE_LABELS[stage],
             "annotation_model": model,
-            "judge_model": judge if stage in {"macro_blocks", "propositions"} else None,
+            "judge_model": judge if stage in JUDGED_STAGES else None,
             "prompts": [{"name": name, "text": prompts[name]} for name in STAGE_PROMPTS[stage]],
         }
     return {"version": 1, "stages": stages,
@@ -385,7 +386,6 @@ function macroCard(row, proposition) {
   card.append(pair);
   if (proposition) {
     const labels = make('div','labels');
-    labels.append(make('span','label ' + (proposition.summary_required ? 'required' : ''), proposition.summary_required ? '摘要必保' : '摘要可选'));
     for (const tag of proposition.tags || []) labels.append(make('span','label strict',tag));
     card.append(labels);
   }
@@ -398,6 +398,7 @@ function renderMetadata(list) {
   const add = (key, value) => { dl.append(make('dt','',key), make('dd','',value)); };
   add('语言', `${row.lang.src.join(', ')} → ${row.lang.tgt}`);
   add('领域', row.domain);
+  add('摘要', row.summary || '—');
   return dl;
 }
 function renderMacro(list) {

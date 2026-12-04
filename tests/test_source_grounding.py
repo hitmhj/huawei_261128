@@ -26,7 +26,9 @@ class SourceGroundingTests(unittest.TestCase):
         image = root / "comic.png"
         image.write_bytes(b"offline image fixture")
         responses = {
-            "metadata": [{"lang": {"src": ["ko"], "tgt": "zh"}, "domain": "Scene/UI_Screenshot"}],
+            "metadata": [{"lang": {"src": ["ko"], "tgt": "zh"}, "domain": "Scene/UI_Screenshot",
+                          "summary": "图中是一张界面截图，显示菜单与价格。"}],
+            "summary_review": [{"issues": []}],
             "macro_blocks": [{"macro_blocks": [block]}],
             "macro_review": reviews or [{"reviewed_macro_ids": ["M1"], "issues": [], "transcription_checks": []}],
             "propositions": [{"propositions": [value]} for value in propositions],
@@ -44,7 +46,7 @@ class SourceGroundingTests(unittest.TestCase):
 
     @staticmethod
     def proposition(src, tgt):
-        return {"src": src, "tgt": tgt, "summary_required": False, "interp_score": 2, "tags": []}
+        return {"src": src, "tgt": tgt, "interp_score": 2, "tags": []}
 
     def test_visual_description_in_src_is_regenerated(self):
         block = {"src": "", "tgt": "", "ps": "气泡中有企鹅和鱼，两者之间有红叉。"}
@@ -55,7 +57,7 @@ class SourceGroundingTests(unittest.TestCase):
         self.assertEqual(calls[1]["previous_error"]["code"], "source")
         row = json.loads((output / "propositions.jsonl").read_text(encoding="utf-8"))
         self.assertEqual(row["src"], "")
-        self.assertEqual(freeze(samples, 1)["version"], 8)
+        self.assertEqual(freeze(samples, 1)["version"], 10)
 
     def test_korean_source_cannot_be_replaced_by_english(self):
         block = {"src": "메뉴", "tgt": "菜单", "ps": ""}

@@ -359,6 +359,7 @@ function renderCard(row) {
     card.append(el('h3', '', '图片元数据'));
     addText(card, '源语言 → 目标语言', `${(row.lang.src || []).join(', ')} → ${row.lang.tgt}`);
     addText(card, '领域', row.domain);
+    addText(card, '摘要', row.summary);
     return card;
   }
   if (stage === 'additional_info') {
@@ -376,7 +377,7 @@ function renderCard(row) {
   }
   if (row.ps) addText(card, '视觉描述', row.ps);
   if (stage === 'propositions') {
-    card.append(el('div', 'score', `${row.summary_required ? '摘要必保' : '摘要可选'} · 重要度 ${row.interp_score}/5`));
+    card.append(el('div', 'score', `重要度 ${row.interp_score}/5`));
     if (row.tags && row.tags.length) card.append(el('div', 'score', row.tags.join(' · ')));
   }
   return card;

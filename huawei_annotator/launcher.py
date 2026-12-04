@@ -110,6 +110,13 @@ def export_report(config):
     return export_checkpoints(args)
 
 
+def collect_submission(config):
+    from collect_submission import main as collect_main
+
+    print("收集已有阶段产物到 submission 提交包；来源目录取本次运行目录，无需选择。")
+    return collect_main(["--config", config])
+
+
 def launch(config):
     settings = load_settings(config)
     pipeline, api = settings["pipeline"], settings["api"]
@@ -148,10 +155,8 @@ def launch(config):
         rate = number("整图通过率阈值（0 到 1，1 表示全部通过）", pipeline["min_pass_rate"],
                       0.000001, 1, float)
         print("通过率按完成全部四阶段及质检的图片数计算；至少用后一批验证候选 Prompt。")
-    budget = None
-    if bundle is None:
-        budget = number("试标/迭代 API 调用次数上限（0 表示不限制）", pipeline["max_requests"] or 0, 0, 1_000_000)
-    production_budget = number("全量生产 API 调用次数上限（0 表示不限制）", pipeline["production_max_requests"] or 0, 0, 1_000_000)
+    # 交互向导不设 API 调用次数上限：始终以 0（不限制）运行。
+    budget = production_budget = 0
     generate_html = yes_no("是否生成 HTML 可视化报告？")
     resume = False
     if output.exists():
@@ -184,7 +189,7 @@ def launch(config):
     print("\n本次启动命令（选项仅对本次生效）：")
     for command in commands:
         print(shlex.join([sys.executable, "-u", "-B", "-m", "huawei_annotator", "--config", config, *command]))
-    print("调用上限 0 表示不限制；调用次数包含质检和重试，续跑会重新计数。")
+    print("本次运行不限制 API 调用次数；调用次数包含标注、质检和重试，续跑会重新计数。")
     if not yes_no("确认使用华为 API 发送图片及文本并开始运行？", False):
         print("已取消。")
         return 0
@@ -204,14 +209,21 @@ def launch(config):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="华为标注管线交互启动")
     parser.add_argument("--config", default="configs/settings.json")
-    parser.add_argument("--action", choices=("annotate", "export"), help="直接进入标注或检查点报告向导")
+    parser.add_argument("--action", choices=("annotate", "export", "submission"), help="直接进入标注、检查点报告或提交包收集")
     args = parser.parse_args(argv)
     try:
         action = args.action
         if action is None:
-            action = "export" if yes_no("是否从已有检查点导出 HTML/TXT 展示报告？", False) else "annotate"
+            if yes_no("是否从已有检查点导出 HTML/TXT 展示报告？", False):
+                action = "export"
+            elif yes_no("是否收集已有阶段产物到 submission 提交包？", False):
+                action = "submission"
+            else:
+                action = "annotate"
         if action == "export":
             return export_report(args.config)
+        if action == "submission":
+            return collect_submission(args.config)
         return launch(args.config)
     except (EOFError, KeyboardInterrupt):
         print("\n交互已中止。")

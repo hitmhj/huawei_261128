@@ -23,6 +23,25 @@ class LauncherTests(unittest.TestCase):
         annotate.assert_not_called()
         report.assert_called_once_with("configs/settings.json")
 
+    def test_start_menu_can_choose_submission(self):
+        with patch.object(launcher, "launch") as annotate, \
+                patch.object(launcher, "export_report") as report, \
+                patch.object(launcher, "collect_submission", return_value=0) as collect, \
+                patch("builtins.input", side_effect=["n", "y"]):
+            self.assertEqual(launcher.main([]), 0)
+        annotate.assert_not_called()
+        report.assert_not_called()
+        collect.assert_called_once_with("configs/settings.json")
+
+    def test_submission_action_skips_annotation_and_export(self):
+        with patch.object(launcher, "launch") as annotate, \
+                patch.object(launcher, "export_report") as report, \
+                patch.object(launcher, "collect_submission", return_value=0) as collect:
+            self.assertEqual(launcher.main(["--action", "submission"]), 0)
+        annotate.assert_not_called()
+        report.assert_not_called()
+        collect.assert_called_once_with("configs/settings.json")
+
     def test_start_menu_can_choose_checkpoint_export(self):
         with patch("builtins.input", return_value="y"), \
                 patch.object(launcher, "launch") as annotate, \
@@ -52,37 +71,40 @@ class LauncherTests(unittest.TestCase):
             code = launcher.launch("configs/settings.json")
         return code, run
 
-    def test_evolve_dispatches_threshold_and_budgets(self):
-        code, run = self.launch(["y", "4", "2", "2", "3", "3", "0.9", "96", "1000", "y"])
+    def test_evolve_dispatches_threshold_and_unlimited_budgets(self):
+        code, run = self.launch(["y", "4", "2", "2", "3", "3", "0.9", "y"])
         self.assertEqual(code, 0)
         args = run.call_args.args[0]
         self.assertIn("evolve", args)
         self.assertEqual(args[args.index("--min-pass-rate") + 1], "0.9")
-        self.assertEqual(args[args.index("--production-max-requests") + 1], "1000")
+        self.assertEqual(args[args.index("--max-requests") + 1], "0")
+        self.assertEqual(args[args.index("--production-max-requests") + 1], "0")
         self.assertIn("--fresh", args)
         self.assertNotIn("--no-html", args)
 
     def test_no_html_is_forwarded_to_evolve(self):
-        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "y"], html="n")
+        code, run = self.launch(["y", "", "", "", "", "", "", "y"], html="n")
         self.assertEqual(code, 0)
         self.assertIn("--no-html", run.call_args.args[0])
 
-    def test_interactive_zero_means_unlimited(self):
-        code, run = self.launch(["y", "", "", "", "", "", "", "0", "0", "y"])
+    def test_budgets_are_always_unlimited_without_asking(self):
+        self.settings["pipeline"]["max_requests"] = 96
+        self.settings["pipeline"]["production_max_requests"] = 1000
+        code, run = self.launch(["y", "", "", "", "", "", "", "y"])
         self.assertEqual(code, 0)
         args = run.call_args.args[0]
         self.assertEqual(args[args.index("--max-requests") + 1], "0")
         self.assertEqual(args[args.index("--production-max-requests") + 1], "0")
 
     def test_no_html_is_forwarded_to_seed_and_produce(self):
-        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"], html="n")
+        code, run = self.launch(["n", "n", "", "", "", "", "y"], html="n")
         self.assertEqual(code, 0)
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertIn("--no-html", call.args[0])
 
     def test_no_cycles_seeds_once_then_produces(self):
-        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"])
+        code, run = self.launch(["n", "n", "", "", "", "", "y"])
         self.assertEqual(code, 0)
         self.assertEqual(run.call_count, 2)
         seed, production = [call.args[0] for call in run.call_args_list]
@@ -92,12 +114,12 @@ class LauncherTests(unittest.TestCase):
                          str(PROJECT / "output/launcher_test/seed/prompt_bundle.json"))
 
     def test_final_no_makes_no_api_calls(self):
-        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "n"])
+        code, run = self.launch(["y", "", "", "", "", "", "", "n"])
         self.assertEqual(code, 0)
         run.assert_not_called()
 
     def test_seed_failure_stops_production(self):
-        code, run = self.launch(["n", "n", "", "", "", "", "", "", "y"], result=2)
+        code, run = self.launch(["n", "n", "", "", "", "", "y"], result=2)
         self.assertEqual(code, 2)
         self.assertEqual(run.call_count, 1)
         self.assertIn("seed", run.call_args.args[0])
@@ -105,14 +127,15 @@ class LauncherTests(unittest.TestCase):
     def test_existing_bundle_runs_production_only(self):
         bundle = PROJECT / "output/previous/prompt_bundle.json"
         with patch.object(launcher, "load_bundle") as load:
-            code, run = self.launch(["n", "y", "", "", "", "y"], bundle=bundle)
+            code, run = self.launch(["n", "y", "", "", "y"], bundle=bundle)
         self.assertEqual(code, 0)
         load.assert_called_once_with(bundle)
         self.assertEqual(run.call_count, 1)
         self.assertIn("produce", run.call_args.args[0])
+        self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("--max-requests") + 1], "0")
 
     def test_declining_resume_stops_before_dispatch(self):
-        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "n"], output_exists=True)
+        code, run = self.launch(["y", "", "", "", "", "", "", "n"], output_exists=True)
         self.assertEqual(code, 0)
         run.assert_not_called()
 
@@ -121,7 +144,7 @@ class LauncherTests(unittest.TestCase):
             self.launch(["y", "", ""], count=3)
 
     def test_resume_does_not_pass_fresh(self):
-        code, run = self.launch(["y", "", "", "", "", "", "", "", "", "y", "y"],
+        code, run = self.launch(["y", "", "", "", "", "", "", "y", "y"],
                                 output_exists=True)
         self.assertEqual(code, 0)
         self.assertNotIn("--fresh", run.call_args.args[0])

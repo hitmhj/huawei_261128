@@ -13,13 +13,18 @@ STAGES = ("metadata", "macro_blocks", "propositions", "additional_info")
 MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
          ".gif": "image/gif", ".webp": "image/webp"}
 FIELDS = {
-    "metadata": {"sample_id", "lang", "domain"},
+    "metadata": {"sample_id", "lang", "domain", "summary"},
     "macro_blocks": {"sample_id", "macro_id", "src", "tgt", "ps"},
     "propositions": {"sample_id", "macro_id", "pros_id", "src", "tgt",
-                     "summary_required", "interp_score", "tags"},
+                     "interp_score", "tags"},
     "additional_info": {"sample_id", "macro_id", "pros_id", "add_id", "output"},
 }
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+TERMINAL = "。．.!！?？;；"
+SUMMARY_PREFIX = re.compile(r"^\s*(摘要|总结|图片摘要|内容摘要)\s*[:：是为]?\s*")
+EXTRA_PREFIX = re.compile(
+    r"^\s*(?:(?:对应的译文|译文|翻译结果|翻译|中文翻译|中文)(?:是|为)"
+    r"|(?:对应的译文|译文|翻译结果|翻译|中文翻译|中文|translation)\s*[:：])\s*", re.I)
 
 
 class Invalid(ValueError):
@@ -87,6 +92,15 @@ def sample_id(value):
             "ids", "sample_id must be a normalized relative image path")
 
 
+def validate_translation(src, tgt):
+    """Keep tgt a bare translation whose sentence-final punctuation mirrors src."""
+    source, target = src.rstrip(), tgt.rstrip()
+    require(bool(source) and bool(target), "fields", "translation check needs non-empty src and tgt")
+    require(not EXTRA_PREFIX.match(target), "translation_extra", "tgt must contain only the translation")
+    require(source[-1] in TERMINAL or target[-1] not in TERMINAL, "translation_punctuation",
+            "tgt must not add sentence-final punctuation absent from src")
+
+
 def validate_row(stage, row):
     keys(row, FIELDS[stage])
     sample_id(row["sample_id"])
@@ -102,6 +116,10 @@ def validate_row(stage, row):
                 "lang", "use unique source language codes and tgt=zh")
         require(not any(code.lower() == "und" for code in src) or len(src) == 1,
                 "lang", "und must be used alone")
+        summary = row["summary"]
+        string(summary, "summary")
+        require("\n" not in summary and "\r" not in summary, "summary", "summary must be a single paragraph")
+        require(not SUMMARY_PREFIX.match(summary), "summary", "summary must not start with a label")
         return
     identifier(row["macro_id"], "macro_id", "M")
     if stage == "macro_blocks":
@@ -109,12 +127,14 @@ def validate_row(stage, row):
             string(row[field], field, empty=True)
         require(bool(row["src"]) == bool(row["tgt"]) and (row["src"] or row["ps"]),
                 "fields", "provide paired src/tgt, or ps for a textless block")
+        if row["src"]:
+            validate_translation(row["src"], row["tgt"])
     elif stage == "propositions":
         identifier(row["pros_id"], "pros_id", "P")
         string(row["src"], "src", empty=True)
         string(row["tgt"], "tgt")
-        require(type(row["summary_required"]) is bool, "scoring",
-                "summary_required must be a boolean")
+        if row["src"]:
+            validate_translation(row["src"], row["tgt"])
         low, high = SCORING["interp_score"]["range"]
         require(type(row["interp_score"]) is int and low <= row["interp_score"] <= high,
                 "scoring", "interp_score must be an integer from 1 to 5")

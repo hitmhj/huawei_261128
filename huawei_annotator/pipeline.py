@@ -164,6 +164,18 @@ def parse_transcription_review(value, targets, blocks):
     return result
 
 
+def parse_summary_review(value, summary):
+    """Only unsupported extra information counts; quotes must come from the summary."""
+    issues = []
+    for issue in rows(value, "issues"):
+        keys(issue, {"quote", "reason"})
+        string(issue["quote"], "quote")
+        string(issue["reason"], "reason")
+        require(issue["quote"] in summary, "references", "summary review quote must come from the summary")
+        issues.append(issue)
+    return issues
+
+
 class Pipeline:
     def __init__(self, model: Model, prompts, examples, *, retries):
         self.model = model
@@ -199,11 +211,22 @@ class Pipeline:
 
     def metadata(self, s):
         def parse(value):
-            keys(value, {"lang", "domain"})
+            keys(value, {"lang", "domain", "summary"})
             row = {"sample_id": s.sid, **value}
             validate_row("metadata", row)
             return [row]
-        return self.ask(s, "metadata", {}, parse)
+
+        feedback = None
+        for review in range(1, self.retries + 2):
+            result = self.ask(s, "metadata", {}, parse, repair=feedback)
+            issues = self.ask(s, "summary_review", {"metadata": no_sample_id(result[0])},
+                              lambda value: parse_summary_review(value, result[0]["summary"]))
+            if not issues:
+                return result
+            s.note("metadata", "coverage_failed", "summary_grounding", review=review)
+            if review > self.retries:
+                raise Invalid("summary_grounding", "summary adds information the image does not support")
+            feedback = "；".join(issue["reason"] for issue in issues)
 
     def macro_blocks(self, s):
         def parse(value):
@@ -325,7 +348,7 @@ class Pipeline:
         def parse(value):
             result = rows(value, "propositions", nonempty=True)
             for i, item in enumerate(result, 1):
-                keys(item, {"src", "tgt", "summary_required", "interp_score", "tags"})
+                keys(item, {"src", "tgt", "interp_score", "tags"})
                 validate_row("propositions", {"sample_id": s.sid, "macro_id": mid,
                                                "pros_id": f"P{i}", **item})
                 validate_proposition_source(item, block, related)
@@ -346,7 +369,7 @@ class Pipeline:
             data = {"metadata": s.data("metadata")[0], "macro_blocks": list(blocks.values()),
                     "propositions": [no_sample_id(row) for row in result]}
             issues = self.ask(s, "coverage", data,
-                              lambda value: parse_review(value, blocks, kinds=("coverage", "unsupported")))
+                              lambda value: parse_review(value, blocks, kinds=("coverage", "unsupported", "translation")))
             if not issues:
                 return result
             issues_by_kind = {}
@@ -355,7 +378,8 @@ class Pipeline:
             for kind, affected in issues_by_kind.items():
                 s.note("propositions", "coverage_failed", kind, review=review, macro_ids=affected)
             if review > self.retries:
-                code = "unsupported" if "unsupported" in issues_by_kind else "coverage"
+                code = next((kind for kind in ("unsupported", "translation", "coverage")
+                             if kind in issues_by_kind), "coverage")
                 affected = ", ".join(issue["macro_id"] for issue in issues)
                 raise Invalid(code, f"unresolved proposition review issues in {affected}")
             for issue in issues:

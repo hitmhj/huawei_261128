@@ -1,14 +1,9 @@
 {
-  "version": 1,
-  "summary_required": {
-    "description": "独立判断该原子命题是否必须进入摘要；它不由 interp_score 的固定阈值代替。",
-    "true": "省略后会损失核心结论、关键事实、主要关系，或改变结论成立条件的必要限定。",
-    "false": "有助于理解但省略后不破坏摘要核心语义的补充细节、背景或重复信息。"
-  },
+  "version": 2,
   "interp_score": {
     "type": "integer",
     "range": [1, 5],
-    "instruction": "先以信息本身的重要程度为主，再结合其与解读任务的关联和剖析价值综合给出一个整数分。摘要二分类独立标注。",
+    "instruction": "先以信息本身的重要程度为主，再结合其与解读任务的关联和剖析价值综合给出一个整数分。",
     "evaluation_aspects": {
       "information_importance": "首要维度：该事实、观点或限定对正确理解全图是否重要。",
       "interpretation_relevance": "辅助维度：是否有助于解读主旨、结构、结论及其约束。",

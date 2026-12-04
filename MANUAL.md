@@ -7,10 +7,11 @@
 
 执行 `bash start.sh` 后，先回答是否从已有检查点导出展示报告。
 
-- 选择 n，进入标注向导，确认图片、输出、迭代、API 调用次数和 HTML 生成。
+- 选择 n，进入标注向导，确认图片、输出、迭代和 HTML 生成。
 - 选择 y，进入展示向导，选择已有 `round_01`、其他轮次或 `production` 目录，导出阶段完整条目。
+- 接着询问“是否收集已有阶段产物到 submission 提交包？”，选择 y 进入提交包收集；两项都选 n 才进入标注向导。
 
-API 调用次数上限输入 0 表示不限制，两个阶段默认均为 0。JSON 配置中对应字段可写 `null` 或 `0`。轮数、通过率和样本数量按各自参数执行。
+交互向导不再询问 API 调用次数上限，始终不限制。命令行模式仍可使用 `--max-requests` 与 `--production-max-requests` 按需设置上限，配置中的 `max_requests` 和 `production_max_requests` 可写 `null` 或 `0`。轮数、通过率和样本数量按各自参数执行。
 
 展示向导可选择 TXT 后缀，默认放到所选图片根目录。例如 `image/261202/checkpoint_preview.txt`。将完整文本复制到本机 VS Code，保存为 `261202/checkpoint_preview.html`，与 `ar_demo_package` 等文件夹同级。报告内含标注文字，通过相对路径加载本机原图。
 
@@ -18,15 +19,41 @@ API 调用次数上限输入 0 表示不限制，两个阶段默认均为 0。JS
 
 导出功能可以在其他终端的标注任务运行时使用。它读取检查点及清单，核对指纹，写入单独的报告文件。
 
+## submission 提交包
+
+`collect_submission.py` 把已有各阶段产物复制到与 `output` 并列的 `submission/` 文件夹，同时生成展示页面和说明文件。交互入口的第二问即指向该功能，也可以直接进入。
+
+```bash
+python collect_submission.py
+python collect_submission.py --run output/evolve_01/production
+python collect_submission.py --require-additional
+bash start.sh --interactive --action submission
+```
+
+- 来源目录：使用配置的本次运行目录，存在 `production/` 时优先；不需要选择，程序会打印实际来源。命令行可用 `--run` 指定。
+- 目标目录：项目根目录下的 `submission/`，重复运行会覆盖同名文件。
+- 内容：四个阶段 JSONL、`manifest.json`、`summary.json`、`checkpoint_preview.html`、`readme.md`。
+- 展示页面内嵌阶段产物文本，图片按相对路径加载（形如 `../image/<数据集>/<文件>`），不内嵌图片；移动页面时需保持相对位置。
+- 缺少 `manifest.json` 或前三个阶段 JSONL 时报错退出，不生成半成品；缺少的可选文件会写进 `readme.md` 的“缺失文件”。
+- `submission/` 属于生成物，已在 `.gitignore` 中忽略。
+
 ## 来源规则升级后的运行
 
 粗块 `src` 只保存原图真实文字，视觉描述放入中文 `ps`。纯视觉粗块的 `src/tgt` 为空。
 
 原子命题的非空 `src` 必须摘录当前粗块或相关粗块原文，保留原语种、字词和标点。跨块摘录以换行分开，并包含当前主块的原文。程序会对这些来源约束执行校验，失败后按 source 错误返工。
 
-视觉命题使用空 `src`，`tgt` 为中文视觉事实，并由当前主块 `ps` 提供依据。报告中显示“视觉事实”。视觉事实与文字命题都继续使用独立的摘要分类、重要度和红线标签。
+视觉命题使用空 `src`，`tgt` 为中文视觉事实，并由当前主块 `ps` 提供依据。报告中显示“视觉事实”。视觉事实与文字命题都继续使用独立的重要度和红线标签。
 
-本次 Prompt 版本升级为 2，冻结包版本升级为 8。升级后以新运行目录重新试标，生成新 Prompt 包。旧结果仍可以导出展示，旧包需要重新生成。实际原图转写的正确性通过视觉质检核验。
+元数据阶段新增整图 `summary`：标注模型直接对整张图片生成一段中文摘要，2 到 5 句，不换行、不加前后缀。程序校验其为非空单段文字且不以“摘要”之类标签开头。
+
+摘要另由独立质检阶段 `summary_review` 复核，使用 `judge_model` 并带原图，只审查摘要是否编造了原图无法支持的额外信息。质检会要求 `quote` 逐字来自摘要；有问题时带反馈重新生成元数据并再次质检，轮数与 `max_retries` 一致，用尽仍有问题则该样本元数据阶段失败。措辞、句数、标点和完整度不在质检范围内。
+
+粗块与原子命题的译文新增保真门禁：`tgt` 只能包含译文本身，不得添加“对应的译文是：”“译文：”“翻译：”等引导语或解释；`src` 末尾没有句末标点时，`tgt` 末尾也不得添加句号、感叹号、问号或分号。违反时按 `translation_extra` 或 `translation_punctuation` 返工，独立质检也会把这两类问题作为 error 或 `translation` 问题退回。纯视觉命题（`src` 为空）不受标点门禁约束。
+
+原子命题不再输出摘要必保二分类 `summary_required`，评分量表只保留 1–5 重要度和红线标签。
+
+本次 Prompt 版本升级为 4，量表版本升级为 2，冻结包版本升级为 10。升级后以新运行目录重新试标，生成新 Prompt 包。旧结果仍可以导出展示，旧包需要重新生成。实际原图转写的正确性通过视觉质检核验。
 
 ## 服务器已有 Python 环境
 
@@ -75,8 +102,8 @@ bash start.sh
 | `pipeline.sample_size` | 每批试标数，默认 2 |
 | `pipeline.max_rounds` | 循环最多轮数，默认 3，至少 2 |
 | `pipeline.min_pass_rate` | 候选晋级通过率，默认 1.0 |
-| `pipeline.max_requests` | 试标/迭代调用上限，默认 null；null 或 0 表示不限制 |
-| `pipeline.production_max_requests` | 全量调用上限，默认 null；null 或 0 表示不限制 |
+| `pipeline.max_requests` | 试标/迭代调用上限，默认 null；null 或 0 表示不限制。交互向导忽略该键，始终不限制 |
+| `pipeline.production_max_requests` | 全量调用上限，默认 null；null 或 0 表示不限制。交互向导忽略该键，始终不限制 |
 | `pipeline.resume` | 是否允许恢复检查点，默认 true |
 
 先检查 Python 环境。
@@ -350,10 +377,11 @@ xdg-open output/pilot_01/viewer.html
 1. 原图是否显示正确。
 2. 粗块是否遗漏标题、脚注、单位或图例。
 3. 原子命题是否过度拆分或遗漏限定条件。
-4. `summary_required` 是否符合摘要需求。
-5. `interp_score` 是否符合 1–5 分量表。
-6. 红线标签是否正确。
-7. 模型和 Prompt 是否符合预期。
+4. 粗块与命题的译文是否只含译文本身，且标点与原文对应。
+5. 元数据中的整图摘要是否为一段连续中文文字，且没有前后缀。
+6. `interp_score` 是否符合 1–5 分量表。
+7. 红线标签是否正确。
+8. 模型和 Prompt 是否符合预期。
 
 如果标注质量不通过，先修改 `configs/prompts.json`，再使用新的输出名重新试标注：
 
@@ -479,7 +507,7 @@ bash scripts/run.sh \
 ### `metadata.jsonl`
 
 ```text
-语言、目标语言和领域分类
+语言、目标语言、领域分类和整图中文摘要
 ```
 
 ### `macro_blocks.jsonl`
@@ -491,7 +519,7 @@ bash scripts/run.sh \
 ### `propositions.jsonl`
 
 ```text
-原子命题、摘要必保分类、1–5 重要度和红线标签
+原子命题、1–5 重要度和红线标签
 ```
 
 ### `additional_info.jsonl`
