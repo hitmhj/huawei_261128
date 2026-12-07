@@ -10,7 +10,13 @@ import time
 import collect_submission as submission
 from huawei_annotator.api_client import APIClient
 from huawei_annotator.bundle import BUNDLE_VERSION, freeze
-from huawei_annotator.checkpoints import RunStore, fingerprint, relative_sample_id, write_json
+from huawei_annotator.checkpoints import (
+    RunStore,
+    fingerprint,
+    relative_sample_id,
+    stable_config,
+    write_json,
+)
 from huawei_annotator.config import CONFIG_DIR, PROJECT, load_control
 from huawei_annotator.model import Fatal
 from huawei_annotator.pipeline import Pipeline, Sample, discover, run
@@ -165,6 +171,45 @@ def print_counts(title, counts, complete, total):
             f"剩余 {max(0, total - accepted)}"
         )
     print(f"  四阶段完整：{complete}/{total}，剩余 {max(0, total - complete)}")
+
+
+def find_resume_output(output_root, image_root, image_paths, expected_config):
+    best = None
+    if not output_root.is_dir():
+        return None
+
+    for path in output_root.glob("restart_*"):
+        manifest_path = path / "manifest.json"
+        if not path.is_dir() or not manifest_path.is_file():
+            continue
+        try:
+            manifest = parse_json(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, Invalid):
+            continue
+        if manifest.get("config") != stable_config(expected_config):
+            continue
+
+        counts, complete, total = summarize_checkpoints(
+            path,
+            image_paths,
+            image_root,
+        )
+        score = (
+            sum(counts.values()),
+            counts["additional_info"],
+            counts["propositions"],
+            counts["macro_blocks"],
+            counts["metadata"],
+            complete,
+        )
+        candidate = (score, path.stat().st_mtime_ns, path, counts, complete, total)
+        if best is None or candidate[:2] > best[:2]:
+            best = candidate
+
+    if best is None:
+        return None
+    _, _, path, counts, complete, total = best
+    return path, counts, complete, total
 
 
 def build_config(settings, images, workers, retries, upstream_records):
@@ -401,9 +446,30 @@ def main(argv=None):
         total = len(image_paths)
         require(total <= 10000, "config", "单次续跑最多支持 10000 张图片")
 
-        out_value = args.out or f"restart_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        output = project_path(output_root / out_value)
         upstream = load_upstream(source)
+        expected_config = build_config(
+            settings,
+            image_root,
+            pipeline["workers"],
+            pipeline["max_retries"],
+            upstream,
+        )
+
+        resumed_counts = None
+        if args.out:
+            output = project_path(output_root / args.out)
+        else:
+            existing = find_resume_output(
+                output_root,
+                image_root,
+                image_paths,
+                expected_config,
+            )
+            if existing is None:
+                out_value = f"restart_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                output = project_path(output_root / out_value)
+            else:
+                output, resumed_counts, resumed_complete, resumed_total = existing
 
         print(f"旧运行：{relative(source)}")
         print(f"可继承元数据和粗块：{len(upstream)} 张")
@@ -414,7 +480,16 @@ def main(argv=None):
                 f"图片：{relative(images)}，共 {total} 张；"
                 f"样本 ID 使用旧运行根目录 {relative(image_root)}"
             )
-        print(f"新运行：{relative(output)}")
+        if resumed_counts is None:
+            print(f"新运行：{relative(output)}")
+        else:
+            print(f"恢复续跑目录：{relative(output)}")
+            print_counts(
+                "该续跑目录已有结果",
+                resumed_counts,
+                resumed_complete,
+                resumed_total,
+            )
         print("将从原子命题继续，结束后自动生成 submission。")
         complete = finish(
             args.config,
