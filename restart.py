@@ -212,6 +212,62 @@ def find_resume_output(output_root, image_root, image_paths, expected_config):
     return path, counts, complete, total
 
 
+def merge_restart_checkpoints(output_root, target, expected_config):
+    compatible = []
+    if not output_root.is_dir() or not target.exists():
+        return 0
+
+    for path in output_root.glob("restart_*"):
+        manifest_path = path / "manifest.json"
+        if not path.is_dir() or not manifest_path.is_file():
+            continue
+        try:
+            manifest = parse_json(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, Invalid):
+            continue
+        if manifest.get("config") == stable_config(expected_config):
+            compatible.append(path)
+
+    if target not in compatible:
+        return 0
+
+    merged = 0
+    for stage in STAGES:
+        candidates = {}
+        for root in compatible:
+            directory = root / "checkpoints" / stage
+            if not directory.is_dir():
+                continue
+            for checkpoint_path in directory.glob("*.json"):
+                if checkpoint_path.is_symlink():
+                    continue
+                try:
+                    checkpoint = parse_json(checkpoint_path.read_text(encoding="utf-8"))
+                except (OSError, Invalid):
+                    continue
+                if (
+                    checkpoint.get("status") == "accepted"
+                    and checkpoint.get("stage") == stage
+                    and isinstance(checkpoint.get("records"), list)
+                ):
+                    candidate = (
+                        checkpoint_path.stat().st_mtime_ns,
+                        checkpoint_path,
+                    )
+                    if checkpoint_path.name not in candidates or candidate[0] > candidates[checkpoint_path.name][0]:
+                        candidates[checkpoint_path.name] = candidate
+
+        target_directory = target / "checkpoints" / stage
+        target_directory.mkdir(parents=True, exist_ok=True)
+        for name, (_, source_path) in candidates.items():
+            destination = target_directory / name
+            if not destination.exists() or destination.read_bytes() != source_path.read_bytes():
+                submission.atomic_write(destination, source_path.read_bytes())
+                merged += 1
+
+    return merged
+
+
 def build_config(settings, images, workers, retries, upstream_records):
     api = settings["api"]
     controls = {name: load_control(name)["version"] for name in ("taxonomy", "scoring", "prompts")}
@@ -455,7 +511,6 @@ def main(argv=None):
             upstream,
         )
 
-        resumed_counts = None
         if args.out:
             output = project_path(output_root / args.out)
         else:
@@ -469,7 +524,13 @@ def main(argv=None):
                 out_value = f"restart_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 output = project_path(output_root / out_value)
             else:
-                output, resumed_counts, resumed_complete, resumed_total = existing
+                output = existing[0]
+
+        merged = merge_restart_checkpoints(
+            output_root,
+            output,
+            expected_config,
+        )
 
         print(f"旧运行：{relative(source)}")
         print(f"可继承元数据和粗块：{len(upstream)} 张")
@@ -480,15 +541,22 @@ def main(argv=None):
                 f"图片：{relative(images)}，共 {total} 张；"
                 f"样本 ID 使用旧运行根目录 {relative(image_root)}"
             )
-        if resumed_counts is None:
+        if not output.exists():
             print(f"新运行：{relative(output)}")
         else:
             print(f"恢复续跑目录：{relative(output)}")
+            if merged:
+                print(f"已从其他兼容续跑目录合并 {merged} 个检查点。")
+            merged_counts, merged_complete, merged_total = summarize_checkpoints(
+                output,
+                image_paths,
+                image_root,
+            )
             print_counts(
-                "该续跑目录已有结果",
-                resumed_counts,
-                resumed_complete,
-                resumed_total,
+                "合并后续跑目录已有结果",
+                merged_counts,
+                merged_complete,
+                merged_total,
             )
         print("将从原子命题继续，结束后自动生成 submission。")
         complete = finish(
