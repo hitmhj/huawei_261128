@@ -16,7 +16,7 @@ from .model import Fatal, RequestBudget
 from .pipeline import Pipeline, discover, run, seed_sample
 from .prompts import PROMPTS
 from .viewer import build_viewer, make_context
-from .schema import Invalid, STAGES, keys, parse_json, require, validate_links
+from .schema import Invalid, STAGES, keys, parse_json, require, validate_links, validate_row
 
 PIPELINE_KEYS = {"image_dir", "output_root", "run_name", "prompt_bundle", "lessons", "workers",
                  "max_retries", "resume", "seed", "sample_size", "few_shot", "max_rounds",
@@ -66,6 +66,10 @@ def parser():
                             help="authorize image/context sharing and API charges")
         worker.add_argument("--fresh", action="store_true", help="require a new output directory")
         worker.add_argument("--no-html", action="store_true", help="skip automatic HTML report generation")
+        worker.add_argument(
+            "--reuse-upstream-from",
+            help="new run directory inherits accepted metadata and macro checkpoints from this old run",
+        )
     for command, minimum in [("seed", 1), ("evolve", 2)]:
         seed = sub.choices[command]
         seed.add_argument("--sample-size", type=bounded(minimum, 10000))
@@ -129,6 +133,40 @@ def validate_output(directory):
     return {stage: len(table) for stage, table in tables.items()}
 
 
+def load_upstream(value):
+    """Load accepted metadata and macro records from another run without modifying it."""
+    source = inside_project(value)
+    manifest_path = source / "manifest.json"
+    require(source.is_dir() and manifest_path.is_file(), "resume",
+            "upstream source must be an existing run directory with manifest.json")
+    manifest = parse_json(manifest_path.read_text(encoding="utf-8"))
+    sample_ids = manifest.get("sample_ids")
+    require(isinstance(sample_ids, list) and all(isinstance(sid, str) for sid in sample_ids),
+            "resume", "upstream manifest has no valid sample_ids")
+    reused = {}
+    for sid in sample_ids:
+        accepted = {}
+        for stage in ("metadata", "macro_blocks"):
+            checkpoint_path = source / "checkpoints" / stage / f"{fingerprint(sid)}.json"
+            if not checkpoint_path.is_file() or checkpoint_path.is_symlink():
+                break
+            checkpoint = parse_json(checkpoint_path.read_text(encoding="utf-8"))
+            if (not isinstance(checkpoint, dict) or checkpoint.get("status") != "accepted"
+                    or checkpoint.get("stage") != stage or checkpoint.get("sample_id") != sid
+                    or not isinstance(checkpoint.get("records"), list)):
+                break
+            for row in checkpoint["records"]:
+                require(isinstance(row, dict) and row.get("sample_id") == sid,
+                        "resume", f"invalid accepted {stage} checkpoint for {sid}")
+                validate_row(stage, row)
+            accepted[stage] = checkpoint["records"]
+        if accepted.keys() == {"metadata", "macro_blocks"}:
+            validate_links({**{stage: [] for stage in STAGES}, **accepted})
+            reused[sid] = accepted
+    require(bool(reused), "resume", "no upstream sample has both accepted metadata and macro_blocks")
+    return reused
+
+
 def pick(args, name, configured):
     value = getattr(args, name, None)
     return configured if value is None else value
@@ -158,6 +196,13 @@ def annotate(args, settings):
                   "sub_account_name", "timeout_seconds"}}),
               "bundle_schema_version": BUNDLE_VERSION,
               "control_versions": controls, "control_sha256": digests}
+    upstream_reuse = None
+    if args.reuse_upstream_from:
+        source = inside_project(args.reuse_upstream_from)
+        require(source != output and not output.is_relative_to(source),
+                "resume", "choose a new output directory outside the upstream source")
+        upstream_reuse = load_upstream(source)
+        config["upstream_reuse_sha256"] = fingerprint(upstream_reuse)
     examples, previous, evolution_settings = {}, None, None
     resume = pipeline_settings["resume"] and not args.fresh
     if args.command in {"seed", "evolve"}:
@@ -193,10 +238,12 @@ def annotate(args, settings):
     try:
         if evolution_settings is not None:
             return evolve(paths, output, backend, evolution_settings, config=config,
-                          image_root=images, previous=previous, resume=resume, generate_html=not args.no_html)
+                          image_root=images, previous=previous, resume=resume, generate_html=not args.no_html,
+                          upstream_reuse=upstream_reuse)
         model = backend if max_requests is None else RequestBudget(backend, max_requests)
         samples = run(paths, output, Pipeline(model, prompts, examples, retries=retries),
-                      workers, config=config, image_root=images, resume=resume, generate_html=not args.no_html)
+                      workers, config=config, image_root=images, resume=resume, generate_html=not args.no_html,
+                      upstream_reuse=upstream_reuse)
     finally:
         backend.close()
     lessons = collect_lessons(samples, previous)

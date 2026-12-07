@@ -22,6 +22,7 @@ STATUS_LABELS = {
     "blocked": "上游阻塞",
     "reused": "复用",
     "resumed": "断点恢复",
+    "upstream": "继承上游",
     "skipped": "终止跳过",
 }
 
@@ -442,9 +443,10 @@ def completed(pool, function, items, limit):
 
 
 def run(images, output, pipeline, workers, *, config, image_root=None, progress=print, reuse=None, resume=False,
-        generate_html=True):
+        generate_html=True, upstream_reuse=None):
     """Run each stage in parallel and restart from validated per-sample checkpoints."""
     reuse = {} if reuse is None else reuse
+    upstream_reuse = {} if upstream_reuse is None else upstream_reuse
     image_root = common_image_root(images) if image_root is None else Path(image_root).resolve()
     store = RunStore(output, images, config, image_root=image_root, resume=resume)
     context = make_context(pipeline.prompts, config.get("api", {}))
@@ -458,8 +460,10 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                     "reuse", "reused rows must be a complete sample from the same image")
             samples.append(Sample(path, sample_id=sid, records=previous.records.copy()))
         else:
-            samples.append(Sample(path, sample_id=sid))
+            records = {stage: list(rows) for stage, rows in upstream_reuse.get(sid, {}).items()}
+            samples.append(Sample(path, sample_id=sid, records=records))
     require(reuse.keys() <= {s.sid for s in samples}, "reuse", "reused sample is not in this run")
+    require(upstream_reuse.keys() <= {s.sid for s in samples}, "reuse", "upstream sample is not in this run")
     counts = {}
     with (output / "progress.log").open("a", encoding="utf-8", buffering=1) as progress_log, \
             ThreadPoolExecutor(max_workers=workers) as pool:
@@ -486,6 +490,9 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
                 if s.sid in reuse:
                     store.save(stage, s, config, [], [])
                     return s, event_start, "reused", "", time.monotonic() - started
+                if stage in s.records and stage in upstream_reuse.get(s.sid, {}):
+                    store.save(stage, s, config, [], [])
+                    return s, event_start, "upstream", "", time.monotonic() - started
                 if store.restore(stage, s, config):
                     if stage in s.records:
                         return s, event_start, "resumed", "", time.monotonic() - started
@@ -522,11 +529,13 @@ def run(images, output, pipeline, workers, *, config, image_root=None, progress=
             counts[stage] = {"accepted": sum(stage in s.records for s in samples),
                              "failed": stats["failed"], "blocked": stats["blocked"],
                              "reused": outcomes["reused"], "resumed": outcomes["resumed"],
+                             "upstream": outcomes["upstream"],
                              "skipped": outcomes["skipped"]}
             emit(f"阶段 {label} 完成 | 耗时={time.monotonic() - stage_started:.2f}秒 "
                  f"| 通过={counts[stage]['accepted']} | 失败={counts[stage]['failed']} "
                  f"| 上游阻塞={counts[stage]['blocked']} | 复用={counts[stage]['reused']} "
-                 f"| 断点恢复={counts[stage]['resumed']} | 终止跳过={counts[stage]['skipped']}")
+                 f"| 断点恢复={counts[stage]['resumed']} | 继承上游={counts[stage]['upstream']} "
+                 f"| 终止跳过={counts[stage]['skipped']}")
     tables = {stage: [row for s in samples for row in s.records.get(stage, ())] for stage in STAGES}
     validate_links(tables)
     write_jsonl(output / "failures.jsonl", (e for s in samples for e in s.events

@@ -155,6 +155,15 @@ def launch(config):
         rate = number("整图通过率阈值（0 到 1，1 表示全部通过）", pipeline["min_pass_rate"],
                       0.000001, 1, float)
         print("通过率按完成全部四阶段及质检的图片数计算；至少用后一批验证候选 Prompt。")
+    upstream_from = None
+    if yes_no("是否复用另一个旧运行中已通过的元数据和粗块，从原子命题继续？", False):
+        upstream_from = confirm_path(
+            "旧运行目录（应包含 checkpoints，例如旧的 round_01）",
+            "output/old_run/round_01",
+            checkpoint_path,
+        )
+        require(upstream_from != output and not output.is_relative_to(upstream_from),
+                "path", "复用上游时请为本次运行选择一个新的输出目录")
     # 交互向导不设 API 调用次数上限：始终以 0（不限制）运行。
     budget = production_budget = 0
     generate_html = yes_no("是否生成 HTML 可视化报告？")
@@ -170,6 +179,8 @@ def launch(config):
     common = ["--images", str(images), "--workers", str(workers), "--max-retries", str(retries), "--allow-api"]
     if not generate_html:
         common.append("--no-html")
+    if upstream_from is not None:
+        common.extend(["--reuse-upstream-from", str(upstream_from)])
     if not resume:
         common.append("--fresh")
     commands = []
