@@ -5,11 +5,14 @@ Run in a checkout of huawei_261128 (Python 3.10+).
     python evaluate.py --check                     # no SDK, no calls or writes
     python evaluate.py                             # image/261202/*/ours.jsonl
     python evaluate.py --report-only               # reuse local judgments only
-    python evaluate.py --root image/261202 --predictions ours.jsonl --workers 4
+    python evaluate.py --workers 4 --retry-rounds 1  # parallel images, retry failed batches
 
 Set api.sub_account_name in configs/settings.json or supply --settings.
 Only the live judge needs Huawei's SDK. Keep the HTML beside the package
 directories. The hidden .judge_cache stores successful judgments, never images.
+The per-request retry limit comes from pipeline.max_retries. Failed batches
+get one more pass at lower concurrency by default. Exit code 2 marks a partial
+report. Re-running the same command resumes from compatible cached responses.
 """
 from __future__ import annotations
 
@@ -21,9 +24,11 @@ from hashlib import sha256
 from html import escape
 import json
 from pathlib import Path
+import re
 import sys
 from tempfile import NamedTemporaryFile
 import threading
+import time
 from urllib.parse import quote
 
 from huawei_annotator.api_client import APIClient
@@ -78,8 +83,12 @@ extra_findings 仅列无据或待核的新增断言，去重，每条含 quote�
 没有问题或 check_extras 为假时用空数组。只输出一个 JSON 对象，顶层必须是 items 和 extra_findings 两个数组，不要 Markdown 或推理过程。"""
 
 
+LOG_LOCK = threading.Lock()
+
+
 def log(message):
-    print(message, flush=True)
+    with LOG_LOCK:
+        print(message, flush=True)
 
 
 def require(ok, message):
@@ -117,7 +126,8 @@ class Case:
     mos: dict = field(default_factory=dict)
     items: dict = field(default_factory=dict)
     extras: list = field(default_factory=list)
-    errors: list = field(default_factory=list)
+    errors: dict[str, str] = field(default_factory=dict)
+    retry_labels: set[str] = field(default_factory=set)
 
     @property
     def package(self):
@@ -263,11 +273,39 @@ def discover(root, filename, max_bytes):
     return cases, skipped
 
 
+def quote_view(text):
+    """Fold whitespace and paired Markdown bold markers, retaining source offsets."""
+    hidden = set()
+    for match in re.finditer(r"(?<![\d*])\*\*(?=\S)[^*\n]+?(?<!\s)\*\*(?![\d*])", text):
+        start, end = match.span()
+        hidden.update((start, start + 1, end - 2, end - 1))
+    chars, offsets = [], []
+    for i, ch in enumerate(text):
+        if i in hidden:
+            continue
+        if ch.isspace():
+            if chars and chars[-1] == " ":
+                continue
+            ch = " "
+        chars.append(ch)
+        offsets.append(i)
+    return "".join(chars), offsets
+
+
 def check_evidence(row, text, *, optional=False):
     require(isinstance(row, dict), "评审记录应为对象")
     string(row.get("evidence"), "evidence")
     string(row.get("quote"), "quote", empty=optional)
-    require(row["quote"] in text, "quote 不是候选原文的连续片段")
+    if row["quote"] in text:
+        return
+    # Never accept a paraphrase. Recover a unique verbatim span for display
+    # and caching only if the discrepancy is purely presentational.
+    source, offsets = quote_view(text)
+    needle = quote_view(row["quote"])[0].strip()
+    start = source.find(needle)
+    if not needle or start < 0 or source.find(needle, start + 1) >= 0:
+        raise Invalid("quote", "quote 无法唯一定位到候选原文的连续片段")
+    row["quote"] = text[offsets[start]:offsets[start + len(needle) - 1] + 1]
 
 
 def validate(result, case, payload):
@@ -322,6 +360,24 @@ def requests_for(case, args):
                 "target_ids": ids[start:start + args.batch_size], "check_extras": start == 0}
 
 
+def service_status(exc):
+    """The shared API client wraps SDK failures in Fatal, retaining __context__.
+
+    Only inspect status fields. SDK exception messages may contain request data.
+    Non-service fatal errors (missing SDK, invalid account config) must propagate.
+    """
+    cause = exc.__cause__ or exc.__context__
+    if (type(cause).__name__ != "ServiceApiError"
+            and str(exc) != "hm_aigc request failed: ServiceApiError"):
+        raise exc
+    for obj in (cause, getattr(cause, "response", None)):
+        for name in ("status_code", "http_status", "http_status_code", "status"):
+            value = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+            if isinstance(value, (str, int)) and re.fullmatch(r"[45]\d\d", str(value)):
+                return int(value)
+    return None
+
+
 class Judge:
     def __init__(self, args, config):
         self.args = args
@@ -331,6 +387,46 @@ class Judge:
         self.calls = 0
         self.hits = 0
         self.lock = threading.Lock()
+        self.resume_at = 0.0
+        self.service_failures = 0
+        self.paused = ""
+        self.account_error = False
+
+    def before_request(self):
+        # All workers observe the same service cooldown. Cached work bypasses it.
+        while not self.stop.is_set():
+            with self.lock:
+                if self.paused:
+                    raise Rejected("paused", self.paused)
+                remaining = self.resume_at - time.monotonic()
+                if remaining <= 0:
+                    self.calls += 1
+                    return
+            self.stop.wait(remaining)
+        raise Fatal("评审已中断")
+
+    def complete(self, client, stage, prompt, payload, image):
+        self.before_request()
+        try:
+            result = client.complete(stage, prompt, payload, image)
+        except Fatal as exc:
+            cause = exc.__cause__ or exc.__context__
+            if isinstance(cause, ConnectionError) or type(cause).__name__ in (
+                    "ConnectionError", "ProtocolError", "RemoteDisconnected"):
+                raise Invalid("connection", "hm_aigc 连接中断") from None
+            status = service_status(exc)
+            detail = "ServiceApiError" + (f" HTTP {status}" if status else "（未提供 HTTP 状态码）")
+            if status in (401, 402, 403):
+                with self.lock:
+                    self.account_error = True
+                    self.paused = f"{detail}，暂停新请求，请核对账号、授权和额度"
+                raise Rejected("account", self.paused) from None
+            if status and status < 500 and status not in (408, 425, 429):
+                raise Rejected("request", detail) from None
+            raise Invalid("service", detail) from None
+        with self.lock:
+            self.service_failures = 0
+        return result
 
     def ask(self, case, label, stage, prompt, payload):
         fingerprint = canonical_json([MODEL, case.key, case.digest, stage, prompt, payload])
@@ -341,6 +437,7 @@ class Judge:
                 validate(result, case, payload)
                 with self.lock:
                     self.hits += 1
+                log(f"[缓存] {case.key}  {label}")
                 return result
             except ValueError:
                 log(f"[缓存无效] {case.key} {label}")
@@ -348,29 +445,42 @@ class Judge:
             raise Invalid("cache", "没有匹配的有效缓存")
         client = APIClient(self.api)
         try:
-            log(f"[送评] {case.key}  {label}")
+            retry_prompt = prompt
             for attempt in range(self.retries + 1):
-                if self.stop.is_set():
-                    raise Fatal("评审已中断")
-                with self.lock:
-                    self.calls += 1
                 try:
-                    result = client.complete(stage, prompt, payload, case.image)
+                    if attempt == 0 and not self.paused:
+                        log(f"[送评] {case.key}  {label}")
+                    result = self.complete(client, stage, retry_prompt, payload, case.image)
                     validate(result, case, payload)
                 except Rejected:
                     raise
                 except Invalid as exc:
+                    service = exc.code in ("service", "connection", "response")
                     if attempt >= self.retries:
+                        if service:
+                            with self.lock:
+                                self.service_failures += 1
+                                if self.service_failures >= 3 and not self.paused:
+                                    self.paused = "连续 3 个请求在重试用尽后仍失败，暂停新请求"
                         raise
-                    log(f"[重试 {attempt + 1}/{self.retries}] {case.key} {label}  {exc}")
-                    self.stop.wait(min(2 ** attempt, 8))
+                    delay = min(5 * 2 ** attempt, 60) if service else min(2 ** attempt, 8)
+                    if service:
+                        with self.lock:
+                            self.resume_at = max(self.resume_at, time.monotonic() + delay)
+                    elif exc.code == "quote":
+                        retry_prompt = prompt + (
+                            "\n上次回包的 quote 未通过原文核验。请从候选回答逐字复制较短的连续片段，"
+                            "保留标点、数字及 Markdown 标记，不要拼接或引用金标。仍须返回所有规定字段。")
+                    log(f"[重试 {attempt + 1}/{self.retries}] {case.key} {label}  {exc}，等待 {delay} 秒")
+                    if not service:
+                        self.stop.wait(delay)
                     continue
                 atomic_write(cache, canonical_json(result))
                 return result
         finally:
             client.close()
 
-    def evaluate(self, case):
+    def evaluate(self, case, retry_only=False):
         if self.stop.is_set():
             return
         # A queued image may have been replaced since preflight. Do not reuse
@@ -387,24 +497,31 @@ class Judge:
         for label, stage, prompt, payload in requests_for(case, self.args):
             if self.stop.is_set():
                 return
+            if retry_only and label not in case.retry_labels:
+                continue
+            case.retry_labels.discard(label)
             try:
                 result = self.ask(case, label, stage, prompt, payload)
             except Invalid as exc:
-                case.errors.append(f"{label} · {exc}")
-                log(f"[异常] {case.key} {case.errors[-1]}")
+                case.errors[label] = f"{label} · {exc}"
+                if not isinstance(exc, Rejected) or exc.code == "paused":
+                    case.retry_labels.add(label)
+                if exc.code != "paused":
+                    log(f"[异常] {case.key} {case.errors[label]}")
                 continue
             except (Fatal, OSError):
                 self.stop.set()
                 raise
+            case.errors.pop(label, None)
             if stage == "summary_review":
                 case.mos = result
             else:
                 case.items.update((row["id"], row) for row in result["items"])
                 case.extras.extend(result["extra_findings"])
 
-    def run(self, cases):
-        with ThreadPoolExecutor(max_workers=self.args.workers) as pool:
-            jobs = {pool.submit(self.evaluate, case): case for case in cases}
+    def run_round(self, cases, workers, retry_only=False):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = {pool.submit(self.evaluate, case, retry_only): case for case in cases}
             try:
                 for i, task in enumerate(as_completed(jobs), 1):
                     case = jobs[task]
@@ -421,6 +538,27 @@ class Judge:
                 for task in jobs:
                     task.cancel()
                 raise
+        if self.paused:
+            log(f"[暂停] {self.paused}。已保留成功结果，未裁决项单列为评审异常。")
+
+    def run(self, cases):
+        workers = self.args.workers
+        rounds = 0 if self.args.report_only else self.args.retry_rounds
+        log(f"[并行] {workers} 个线程  每个请求最多重试 {self.retries} 次  自动补评最多 {rounds} 轮")
+        self.run_round(cases, workers)
+        for i in range(rounds):
+            pending = [c for c in cases if c.retry_labels]
+            if not pending or self.account_error:
+                break
+            workers = max(1, workers // 2)
+            delay = min(10 * 2 ** i, 60)
+            batches = sum(len(c.retry_labels) for c in pending)
+            log(f"[自动补评 {i+1}/{rounds}] {len(pending)} 张图  {batches} 个请求  "
+                f"{workers} 个线程  等待 {delay} 秒")
+            self.stop.wait(delay)
+            self.paused = ""
+            self.service_failures = 0
+            self.run_round(pending, workers, retry_only=True)
         log(f"[评审] {MODEL}  实际请求 {self.calls}  复用缓存 {self.hits}")
 
 
@@ -701,7 +839,7 @@ def case_html(case):
         f'<a href="{src}" target="_blank" rel="noopener"><img loading="lazy" decoding="async" src="{src}" alt="{key}"></a>',
         f'<figcaption><a href="{src}" target="_blank" rel="noopener">打开原图 ↗</a> · {key}</figcaption>',
         '</figure><div>'])
-    parts.extend(f'<p class="callout error">{escape(error)}</p>' for error in case.errors)
+    parts.extend(f'<p class="callout error">{escape(error)}</p>' for error in case.errors.values())
     parts.extend([
         f'<h3>模型摘要 · {score}</h3><pre>{escape(case.summary) if case.summary.strip() else "（空答）"}</pre>',
         f'<h3>金标摘要</h3><p class="prose">{escape(case.gold["metadata"]["summary"])}</p>'])
@@ -765,6 +903,8 @@ def main(argv=None):
     parser.add_argument("--predictions", default="ours.jsonl", help="每包的预测文件名，默认 ours.jsonl")
     parser.add_argument("--settings", type=Path, default=PROJECT / "configs" / "settings.json")
     parser.add_argument("--workers", type=int, help="并行图片数，默认沿用 pipeline.workers")
+    parser.add_argument("--retry-rounds", type=int, default=1,
+                        help="单次请求用尽重试后，降低并发补评失败项的轮数，默认 1，0 关闭")
     parser.add_argument("--batch-size", type=int, default=24, help="每次判定的解读命题数，默认 24")
     parser.add_argument("--summary-spec", default=SUMMARY_SPEC, help="产品对摘要的实际要求")
     parser.add_argument("--interpret-spec", default=INTERPRET_SPEC, help="产品对解读的实际要求")
@@ -780,6 +920,7 @@ def main(argv=None):
             args.workers = pipeline["workers"]
         require(type(args.workers) is int and args.workers > 0 and args.batch_size > 0,
                 "workers 和 batch-size 必须为正整数")
+        require(args.retry_rounds >= 0, "retry-rounds 应为非负整数")
         require(type(pipeline["max_retries"]) is int and pipeline["max_retries"] >= 0,
                 "pipeline.max_retries 应为非负整数")
         cases, skipped = discover(args.root, args.predictions, cfg["api"]["max_image_bytes"])
