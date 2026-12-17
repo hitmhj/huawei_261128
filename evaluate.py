@@ -157,8 +157,27 @@ def load_gold(path, key, root):
     return gold, props
 
 
+def resolve_prediction_path(rel, package, images):
+    """Resolve only against this package's scanned originals, never by basename."""
+    sample_id(rel)
+    if rel in images:
+        return rel
+
+    # Some exports retain the original language folder, e.g. zh/书籍.jpg.
+    # Keep every subdirectory and only strip a matching package language.
+    prefix, sep, tail = rel.partition("/")
+    require(sep and package == f"{prefix}_demo_package",
+            f"找不到包内原图 {rel}，请核对 originals 相对路径和包名前缀")
+    candidates = [f"originals/{tail}", f"originals/{rel}"]
+    matches = [key for key in candidates if key in images]
+    require(matches, f"找不到原图 {rel}，已检查 {' 和 '.join(candidates)}")
+    require(len(matches) == 1, f"{rel} 同时匹配 {' 和 '.join(matches)}，请指定完整 originals 路径")
+    return matches[0]
+
+
 def prediction_rows(path, images):
     result = {}
+    mapped = 0
     with path.open(encoding="utf-8-sig") as f:
         for line_no, line in enumerate(f, 1):
             if not line.strip():
@@ -168,14 +187,19 @@ def prediction_rows(path, images):
                 require(isinstance(row, dict), "应为单个 JSON 对象")
                 raw = row.get("relative_path")
                 string(raw, "relative_path")
-                rel = raw.replace("\\", "/")
-                sample_id(rel)
-                require(rel in images, f"找不到包内原图 {rel}，禁止跨包匹配")
+                raw = raw.replace("\\", "/")
+                rel = resolve_prediction_path(raw, path.parent.name, images)
                 require(row.get("image_name") == images[rel].name, "image_name 与 relative_path 不一致")
                 require(rel not in result, f"同一图片重复输出 {rel}")
                 result[rel] = row
+                if rel != raw:
+                    mapped += 1
+                    if mapped == 1:
+                        first_mapping = f"{raw} → {rel}"
             except ValueError as exc:
                 raise ValueError(f"{path.parent.name}/{path.name} 第 {line_no} 行，{exc}") from exc
+    if mapped:
+        log(f"[路径] {path.parent.name}  匹配语言前缀 {mapped} 条  首条 {first_mapping}")
     return result
 
 
