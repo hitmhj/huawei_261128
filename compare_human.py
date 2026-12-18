@@ -6,7 +6,8 @@
 
 The default human directory is human/ beside the HTML, falling back to the HTML
 directory itself. The source HTML, its JSON neighbors and images are read-only.
-Ranking is per task over common, resolved cases. No model or SDK is used.
+Compare the original R and R without visual propositions on the same images.
+Both reuse the HTML's judgements. No model or SDK is used.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ FIELDS = {"img_accuracy": "图像准确性", "completeness": "完整性", "infer
           "structure": "结构", "language": "语言", "scene": "场景"}
 MEDIA = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 WEIGHTS = {5: 16, 4: 8, 3: 4, 2: 2, 1: 1}
-TASKS = {"r": "解读 R", "mos": "摘要评分"}
+TASKS = {"r": "含视觉 R", "text": "不含视觉 R", "mos": "摘要评分"}
 
 
 def normalized(value):
@@ -109,20 +110,14 @@ class ReportReader(HTMLParser):
             self.stack.clear()
 
 
-def read_r(label, facts, expected):
-    """Recover unrounded single-image R only when the visible report agrees."""
-    pct = re.fullmatch(r"(\d+(?:\.\d+)?)%", label)
+def weighted_r(facts):
+    """Rebuild the grade denominators and normalize over the remaining grades."""
+    if not facts:
+        return None, "无可计分命题"
     if any(f[1] == "评审异常" for f in facts):
         return None, "解读评审异常"
-    if any(f[1] == "待核" for f in facts) or label.count("%") > 1:
+    if any(f[1] == "待核" for f in facts):
         return None, "解读有待核项或区间"
-    if not pct or not 0 <= float(pct[1]) <= 100:
-        return None, "无有效 R"
-    visible = float(pct[1])
-    if not facts:
-        return visible, ""
-    if expected is not None and len(facts) != expected:
-        return None, "命题数量与报告不符"
     groups = defaultdict(Counter)
     for title, state, *_ in facts:
         level = re.search(r"([1-5])\s*级$", title)
@@ -131,21 +126,54 @@ def read_r(label, facts, expected):
         groups[int(level[1])][state] += 1
     score = 100 * fsum(WEIGHTS[k] * c["命中"] / c.total() for k, c in groups.items())
     score /= sum(WEIGHTS[k] for k in groups)
+    return round(score, 10), ""
+
+
+def read_r(label, facts, expected=None):
+    """Recover unrounded single-image R only when the visible report agrees."""
+    pct = re.fullmatch(r"(\d+(?:\.\d+)?)%", label)
+    if facts and expected is not None and len(facts) != expected:
+        return None, "命题数量与报告不符"
+    score, reason = weighted_r(facts) if facts else (None, "")
+    if reason:
+        return None, reason
+    if label.count("%") > 1:
+        return None, "解读有待核项或区间"
+    if not pct or not 0 <= float(pct[1]) <= 100:
+        return None, "无有效 R"
+    visible = float(pct[1])
+    if score is None:
+        return visible, ""
     if abs(score - visible) > 0.005001:
         return None, "R 与报告中的逐项判定不符"
-    return round(score, 10), ""
+    return score, ""
+
+
+def text_only_r(facts, sources):
+    """Use only propositions with a known, nonempty transcription."""
+    ids = [f[0].split(" · ")[0] for f in facts]
+    if not sources or not facts:
+        return None, "报告缺少完整金标或逐项判定"
+    if len(ids) != len(set(ids)) or set(ids) != sources.keys():
+        return None, "金标与逐项判定的命题编号无法一一对应"
+    if any(f[6] is None for f in facts):
+        return None, "金标命题缺少有效 src，无法区分视觉与文字"
+    remaining = [f for f in facts if not f[6]]
+    if not remaining:
+        return None, "全部为视觉命题，移除后无可计分命题"
+    return weighted_r(remaining)
 
 
 def visual_context(node):
     """Only explicit empty proposition src denotes a visual fact in split_json."""
     sub = next(node.find("details", "sub"), None)
     if sub is None:
-        return [], set()
+        return [], {}
     try:
         gold = json.loads(next((p.text() for p in sub.find("pre")), ""))
     except (ValueError, RecursionError):
-        return [], set()
-    descriptions, facts = [], set()
+        return [], {}
+    descriptions, sources = [], {}
     blocks = gold.get("macro_blocks") if isinstance(gold, dict) else None
     for m, block in enumerate(blocks if isinstance(blocks, list) else [], 1):
         if not isinstance(block, dict):
@@ -154,9 +182,10 @@ def visual_context(node):
         if isinstance(ps, str) and ps.strip():
             descriptions.append(f"M{m}　{ps}")
         for p, prop in enumerate(props if isinstance(props, list) else [], 1):
-            if isinstance(prop, dict) and prop.get("src") == "":
-                facts.add(f"M{m}.P{p}")
-    return descriptions, facts
+            pid = f"M{m}.P{p}"
+            src = prop.get("src") if isinstance(prop, dict) and prop.get("id", pid) == pid else None
+            sources[pid] = (src == "") if isinstance(src, str) and (src == "" or src.strip()) else None
+    return descriptions, sources
 
 
 def parse_case(node, key):
@@ -177,7 +206,7 @@ def parse_case(node, key):
     mos_label, r_label = get("摘要 "), get("R ")
     mos = int(mos_label) if re.fullmatch("[1-5]", mos_label) else None
     mos_reason = "" if mos else f"摘要{mos_label or '无有效分数'}"
-    pictures, visual_ids = visual_context(node)
+    pictures, sources = visual_context(node)
     facts = []
     for fact in node.find("div", "fact"):
         title = next((b.text() for b in fact.find("b")), "")
@@ -185,11 +214,18 @@ def parse_case(node, key):
         prop = next((p.text() for p in fact.find("p", "prose")), "")
         evidence = next((p.text() for p in fact.find("p", "hint") if "dir" not in p.attrs), "")
         excerpt = next((p.text() for p in fact.find("blockquote")), "")
-        visual = title.split(" · ")[0] in visual_ids
+        visual = sources.get(title.split(" · ")[0])
         facts.append([title, pills[0] if pills else "", prop, excerpt, evidence,
                       " · ".join(pills[1:]), visual])
     n = re.search(r"/\s*(\d+)$", get("命中 "))
-    r, r_reason = read_r(r_label, facts, int(n[1]) if n else None)
+    expected = int(n[1]) if n else None
+    r, r_reason = read_r(r_label, facts, expected)
+    # A pending or failed visual verdict does not block the text-only score.
+    unresolved = any(f[1] in ("待核", "评审异常") for f in facts)
+    if r is not None or (unresolved and expected in (None, len(facts))):
+        text, text_reason = text_only_r(facts, sources)
+    else:
+        text, text_reason = None, r_reason
     # Read heading siblings, never treating the nested gold JSON as candidate text.
     sections = defaultdict(list)
     body = next(node.find("div", "casebody"), None)
@@ -206,15 +242,18 @@ def parse_case(node, key):
     summary = "\n".join(sections["模型摘要"])
     interpretation = "\n".join(sections["模型解读"])
     if "缺少预测行" in badges:
-        mos = r = None
-        mos_reason = r_reason = "缺少预测行"
+        mos = r = text = None
+        mos_reason = r_reason = text_reason = "缺少预测行"
     elif "模型报错" in badges:
         if summary in ("", "（空答）"):
             mos, mos_reason = None, "模型报错且缺摘要"
         if interpretation in ("", "（空答）"):
-            r, r_reason = None, "模型报错且缺解读"
-    return dict(key=key, pkg=pkg, mos=mos, r=r, mosLabel=mos_label, rLabel=r_label,
-                why={"mos": mos_reason, "r": r_reason}, facts=facts, summary=summary,
+            r = text = None
+            r_reason = text_reason = "模型报错且缺解读"
+    return dict(key=key, pkg=pkg, mos=mos, r=r, text=text, mosLabel=mos_label, rLabel=r_label,
+                textLabel=f"{text:.2f}%" if text is not None else "N/A",
+                visualCount=sum(f[6] is True for f in facts),
+                why={"mos": mos_reason, "r": r_reason, "text": text_reason}, facts=facts, summary=summary,
                 interpretation=interpretation, gold="\n".join(sections["金标摘要"]),
                 reason="\n".join(sections["评分依据"]), extras="\n".join(sections["金标外的额外断言"]),
                 flags=badges[3:], pictures=pictures)
@@ -357,13 +396,18 @@ def match_cases(ai, human, issues):
         pair = {**row, **first, "why": row["why"].copy()}
         answers = pair.pop("answered")
         for task, field, attr in (("mos", "ai_summary_results", "summary"),
-                                  ("r", "ai_interpret_results", "interpretation")):
+                                  ("r", "ai_interpret_results", "interpretation"),
+                                  ("text", "ai_interpret_results", "interpretation")):
             original = answers[field]
             if isinstance(original, str) and original.strip() != pair[attr].strip():
                 pair[task] = None
                 pair["why"][task] = "人工文件中的回答与 AI 报告不同"
+        omissions = defaultdict(list)
+        for task, reason in pair["why"].items():
             if pair[task] is None:
-                issues.append((TASKS[task] + "未计", row["key"], pair["why"][task]))
+                omissions[reason].append(TASKS[task])
+        for reason, titles in omissions.items():
+            issues.append(("、".join(titles) + " 未计", row["key"], reason))
         pairs.append(pair)
     return pairs
 
@@ -392,8 +436,8 @@ def rank_correlation(rx, ry):
     return fsum(a*b for a, b in zip(x, y)) / den if den else None
 
 
-def bootstrap(x, y):
-    """Exploratory percentile interval, resampling matched images, not pairs of ranks."""
+def bootstrap(x, y, z=None):
+    """Resample matched images for rho, or paired delta rho when z is supplied."""
     n = len(x)
     if n < 10:
         return None
@@ -401,9 +445,11 @@ def bootstrap(x, y):
     correlations = []
     for _ in range(1000):
         ids = rng.choices(range(n), k=n)
-        rho = rank_correlation(midranks([x[i] for i in ids]), midranks([y[i] for i in ids]))
-        if rho is not None:
-            correlations.append(rho)
+        human = midranks([x[i] for i in ids])
+        rho = rank_correlation(human, midranks([y[i] for i in ids]))
+        other = rank_correlation(human, midranks([z[i] for i in ids])) if z is not None else 0
+        if rho is not None and other is not None:
+            correlations.append(rho - other)
     if len(correlations) < 950:
         return None
     correlations.sort()
@@ -453,6 +499,42 @@ def compare(rows, ids, task):
                 verdict=conclusion(task, n, rho, ci, agree, reverse, total))
 
 
+def paired_scores(rows, ids, stats):
+    """Compare two scoring rules on exactly the same images, including human ranks."""
+    common = [i for i in ids if rows[i]["r"] is not None and rows[i]["text"] is not None]
+    n = len(common)
+    both = {t: stats[t].copy() if stats[t]["n"] == n else compare(rows, common, t)
+            for t in ("r", "text")}
+    visual = sum(rows[i]["visualCount"] > 0 for i in common)
+    changed = sum(rows[i]["r"] != rows[i]["text"] for i in common)
+    a, b = both["r"], both["text"]
+    delta = interval = rate_delta = None
+    if a["rate"] is not None:
+        rate_delta = a["rate"] - b["rate"]
+    if a["rho"] is not None and b["rho"] is not None:
+        delta = a["rho"] - b["rho"]
+        if changed:
+            interval = bootstrap([rows[i]["human"] for i in common],
+                                 [rows[i]["r"] for i in common], [rows[i]["text"] for i in common])
+    if not n:
+        note = "没有两版均有效的图片，请查看排除原因。"
+    elif not visual:
+        note = "共同样本没有标注为纯视觉的命题，两版计分相同。"
+    elif not changed:
+        note = "计入视觉命题后，共同样本的单图分数均未改变。"
+    elif delta is None:
+        note = "样本不足或分数相同，无法比较两版的排序相关性。"
+    elif abs(delta) < 0.0005:
+        note = "两版与人工排序的相关系数差异小于 0.0005。"
+    else:
+        name = "含视觉版" if delta > 0 else "不含视觉版"
+        note = f"在这批共同图片上，{name}与人工总分的排序相关性更高。"
+        if not interval or interval[0] <= 0 <= interval[1]:
+            note += "现有证据不足以判断这一差异是否稳定。"
+    return dict(**both, n=n, visual=visual, changed=changed, delta=delta,
+                ci=interval, rateDelta=rate_delta, note=note)
+
+
 def analyze(rows):
     scopes = defaultdict(list)
     for i, row in enumerate(rows):
@@ -461,15 +543,16 @@ def analyze(rows):
     result = []
     for name, ids in [("", all_ids), *sorted(scopes.items())]:
         stats = {task: compare(rows, ids, task) for task in TASKS}
-        result.append(dict(name=name, ids=ids, **stats))
-    for task in TASKS:
-        by_package = [s[task]["rho"] for s in result[1:] if s[task]["rho"] is not None]
-        if len(by_package) > 1:
-            positive = sum(x > 0 for x in by_package)
-            result[0][task]["verdict"] += (
-                f" 分包后，{len(by_package)} 个可计算的数据包中有 {positive} 个呈正相关。")
-            if min(by_package) < 0 < max(by_package):
-                result[0][task]["verdict"] += "不同包的方向有差异，需分包复核。"
+        result.append(dict(name=name, ids=ids, paired=paired_scores(rows, ids, stats), **stats))
+    for groups, tasks in ((result, TASKS), ([s["paired"] for s in result], ("r", "text"))):
+        for task in tasks:
+            by_package = [s[task]["rho"] for s in groups[1:] if s[task]["rho"] is not None]
+            if len(by_package) > 1:
+                positive = sum(x > 0 for x in by_package)
+                groups[0][task]["verdict"] += (
+                    f" 分包后，{len(by_package)} 个可计算的数据包中有 {positive} 个呈正相关。")
+                if min(by_package) < 0 < max(by_package):
+                    groups[0][task]["verdict"] += "不同包的方向有差异，需分包复核。"
     return result
 
 
@@ -532,6 +615,11 @@ button:hover,summary:hover,.link:hover{color:var(--teal)}
 .tabs [aria-pressed=true]{background:white;color:var(--teal);box-shadow:0 1px 4px #28475714}
 .panel,.item,.guide{background:white;border:1px solid var(--line);border-radius:13px;min-width:0}
 .panel{padding:18px 20px}
+#paired:not([hidden]){display:grid;grid-template-columns:1fr 1.1fr;align-items:center;gap:10px 22px;margin-top:14px}
+#paired .scroll{min-width:0}
+#paired th,#paired td{padding:6px 9px}
+#paired .selected{background:var(--light);color:var(--teal);font-weight:600}
+#paired .hint{margin-bottom:0}
 #summary{margin-top:14px;border-top:3px solid var(--teal)}
 .metrics{display:grid;grid-template-columns:1fr 1.2fr 1fr;gap:16px}
 .stat b{display:block;font-size:clamp(23px,3.2vw,36px);line-height:1.35;margin:4px 0;color:var(--teal)}
@@ -562,6 +650,9 @@ table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap}
 th,td{font-weight:400;text-align:right;padding:10px;border-bottom:1px solid var(--line)}
 th{color:var(--muted);background:#f6f9fa;font-size:13px}
 td:first-child,th:first-child{text-align:left}
+#breakdown th[colspan]{text-align:center}
+#breakdown th[colspan],#breakdown td:nth-child(3n),#breakdown tr+tr th:nth-child(3n+1){border-left:1px solid var(--line)}
+#breakdown tr+tr th{text-align:right}
 tr.active td{background:var(--light);font-weight:600}
 tr:last-child td{border-bottom:none}
 .guide{margin-top:12px;padding:0 17px}
@@ -570,7 +661,7 @@ summary{font-weight:600;padding:13px 0}
 .tools{margin:14px 0}
 .tools input{flex:1;min-width:155px}
 .item{margin:7px 0;scroll-margin-top:14px}
-.item>summary{padding:15px;display:grid;grid-template-columns:minmax(145px,2fr) repeat(3,minmax(70px,1fr)) minmax(102px,1fr);
+.item>summary{padding:15px;display:grid;grid-template-columns:minmax(145px,1.65fr) repeat(3,minmax(90px,1.1fr)) minmax(60px,.8fr) minmax(96px,1fr);
 gap:12px;align-items:center;list-style:none}
 .item>summary::-webkit-details-marker{display:none}
 .item>summary>span{min-width:0}
@@ -592,13 +683,14 @@ img{display:block;width:100%;max-height:70vh;object-fit:contain;background:var(-
 #log th:first-child{width:20%}
 .empty{color:var(--muted);padding:20px 0}
 footer{margin-top:24px}
-@media(max-width:900px){.grid{grid-template-columns:1fr}.item>summary{gap:7px;padding:12px}.detail{grid-template-columns:1fr}figure{position:static}}
+@media(max-width:1000px){#paired:not([hidden]){grid-template-columns:1fr}.grid{grid-template-columns:1fr}.item>summary{gap:7px;padding:12px}.detail{grid-template-columns:1fr}figure{position:static}}
+@media(max-width:720px){.item>summary{grid-template-columns:repeat(2,minmax(0,1fr))}.item>summary>span:first-child{grid-column:1/-1}}
 @media(max-width:620px){main{padding:17px 12px 42px}.panel{padding:14px}.metrics{grid-template-columns:1fr 1fr;gap:9px}
 .stat:last-child{grid-column:1/-1;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.stat label{font-size:14px}
-.tools>*{flex-basis:100%}.item>summary{grid-template-columns:repeat(2,minmax(0,1fr))}
-.item>summary>span:first-child{grid-column:1/-1}.detail{padding:10px 12px}
+.tools>*{flex-basis:100%}.detail{padding:10px 12px}
 #log td,#log th{font-size:12px;padding:5px}.diff{grid-template-columns:minmax(68px,32%) 1fr 77px;gap:9px}
-.tabs button{padding:6px 13px}.legend{gap:5px 13px}}
+.tabs{width:100%}.tabs button{padding:6px 3px;flex:1;font-size:14px}.legend{gap:5px 13px}
+#paired th,#paired td{font-size:12px;padding:6px 3px}#overview select{font-size:13px;padding:7px}}
 </style>
 </head>
 <body>
@@ -608,10 +700,14 @@ footer{margin-top:24px}
 <p class="hint" id="coverage"></p>
 <section class="line" id="overview">
 <div class="tabs" role="group" aria-label="选择 AI 评分">
-<button type="button" data-task="r" aria-pressed="true">解读 R</button>
+<button type="button" data-task="r" aria-pressed="true">含视觉 R</button>
+<button type="button" data-task="text" aria-pressed="false">不含视觉 R</button>
 <button type="button" data-task="mos" aria-pressed="false">摘要评分</button></div>
-<select id="scope" aria-label="统计范围"></select>
+<div class="line"><select id="sample" aria-label="解读排名样本">
+<option value="common">两版共同有效图</option><option value="all">各版全部有效图</option></select>
+<select id="scope" aria-label="统计范围"></select></div>
 </section>
+<div class="panel" id="paired" aria-live="polite"></div>
 <div class="panel" id="summary">
 <div class="metrics" id="metrics"></div><p id="verdict" aria-live="polite"></p>
 <p class="hint" id="context"></p>
@@ -625,20 +721,24 @@ footer{margin-top:24px}
 <div class="legend"><span style="--c:var(--blue)">人工名次</span><span style="--c:var(--teal)">AI 名次</span></div>
 <div id="gaps"></div></div></div>
 <section id="packages" class="panel"><h2>各语种的排序一致性</h2>
-<p class="hint">各行独立取交集并排名。全体结果包含跨语种比较，不等于各包结果的平均值。</p>
+<p class="hint" id="groupHint"></p>
 <div id="breakdown" class="scroll"></div></section>
 <details class="guide"><summary>如何阅读排名与结论</summary>
-<p>人工按百分制总分排名。文件有明确总分时使用该值，否则将图像准确性、完整性、推断、结构、语言、场景六项相加。AI 侧分别使用每图的摘要整数分和单图解读 R。解读以报告的命题等级与判定还原精度，缺少逐项信息时使用报告显示的百分比。两种量表仅比较排序。</p>
-<p>每个任务独立选取双方有可用评分的图片。最高分为第 1 名，同分取平均名次。Spearman ρ 为两组名次的相关系数，取值从 −1 到 1，越接近 1 表示排序越相似。少于两张图或任意一边全部同分时显示 N/A。</p>
+<p>人工按百分制总分排名。文件有明确总分时使用该值，否则将图像准确性、完整性、推断、结构、语言、场景六项相加。两版解读沿用同一人工总分、同一模型回答和同一批命题判定。摘要沿用原报告的 1 至 5 分，单独与人工总分比较。</p>
+<p><b>含视觉 R</b> 沿用原报告的全部命题。<b>不含视觉 R</b> 仅移除金标中 src 为空字符串的纯视觉命题。同一块内的文字命题保留。画面说明 ps 本身不单独计分。两版均未重新调用评审模型，无法由此推断评审时隐藏图片会有什么影响。</p>
+<p>每图按重要性等级计算命中率（命中数 ÷ 该级命题数）。5 至 1 级的权重依次为 16、8、4、2、1。R = Σ（该级命中率 × 权重）÷ Σ 权重。每版仅对保留命题的等级求和。剔除后没有文字命题或缺少可靠来源时，不含视觉 R 显示 N/A。含视觉 R 优先由逐项判定还原精度，缺少逐项信息时使用报告显示的百分比。</p>
+<p>两版对照始终基于人工与两版 R 都有效的同一批图片，差值均按含视觉减去不含视觉计算。下方图表和排名默认使用共同样本，也可切换到各版全部有效图。若仅视觉命题待核或异常，文字判定完整时仍可计入不含视觉版的全部有效图。</p>
+<p>最高分为第 1 名，同分取平均名次。Spearman ρ 为两组名次的相关系数，取值从 −1 到 1，越接近 1 表示排序越相似。少于两张图或任意一边全部同分时显示 N/A。</p>
 <p>两两一致率的分母是人工分出高低的案例对数。分子是 AI 与人工同序的对数。逆序、AI 同分单列，人工同分对不计入分母。不同案例对可能共用同一张图，不能当作独立样本。</p>
 <p>金标中的 additional_info 提供背景，未提及不扣分。模型在金标外新增的无依据断言单列复核，不直接改变 R 或专项错误率。若新增内容与金标命题冲突，该命题可判未命中。误导性的摘要扩写会影响摘要评分。人工评分中已有的扣分保留。</p>
-<p>区间用于提示不确定性。有效图不少于 10 张时，对配对图片做 1,000 次有放回抽样，每次重新排名。至少 950 次可计算时报告 ρ 的 2.5% 和 97.5% 分位数。区间下界为正且同序多于逆序时，才报告对辅助排序有支持。该规则仅用于探索。</p>
+<p>有效图不少于 10 张时，对配对图片做 1,000 次有放回抽样，每次重新排名。至少 950 次可计算时报告 ρ 的 2.5% 和 97.5% 分位数。有分数变化且两版 ρ 均有效时，Δρ 区间用同批抽样中两版 ρ 的差计算。单版 ρ 区间下界为正且同序多于逆序时，才报告对辅助排序有支持。该规则仅用于探索。</p>
 <p>按数据包与图片路径或唯一文件名匹配，保留编号。缺预测行、待核区间及评审异常不作为有效分数。若人工文件未附回答，图片匹配无法确认双方评价了同一版输出。请核对模型、批次和原文。排序相关性无法单独证明分值准确或评分权重最优。</p>
 </details>
 <section id="cases"><div class="line"><h2>逐图排名与评分依据</h2><small id="shown"></small></div>
 <div class="tools"><input id="query" type="search" aria-label="搜索案例" placeholder="搜索文件名、回答、人工备注">
 <select id="order" aria-label="排序">
 <option value="gap">名次差从大到小</option><option value="human">人工分从高到低</option>
+<option value="visual">两版 R 差值绝对值从大到小</option>
 <option value="ai">AI 分从高到低</option><option value="higher">AI 排名更靠前优先</option>
 <option value="lower">AI 排名更靠后优先</option><option value="name">按文件名</option></select>
 <select id="subset" aria-label="显示范围"><option value="all">同图匹配的全部案例</option>
@@ -662,7 +762,14 @@ const pct=x=>x==null?'N/A':(100*x).toFixed(1)+'%';
 const rho=x=>x==null?'N/A':x.toFixed(3);
 const rank=x=>Number.isInteger(x)?String(x):x.toFixed(1);
 const shortName=i=>rows[i].key.replace('_demo_package/originals/',' / ');
-const aiText=(c,t)=>t==='r'?(c.rLabel||'N/A'):(c.mosLabel||'N/A');
+const aiText=(c,t)=>c[t+'Label']||'N/A';
+const signed=(x,digits,unit='')=>{
+  if(x==null)return 'N/A';
+  const v=Number(x.toFixed(digits));
+  return (v>0?'+':'')+v.toFixed(digits)+unit;
+};
+const difference=c=>c.r==null||c.text==null?null:c.r-c.text;
+const selection=(g,t)=>t!=='mos'&&$('sample').value==='common'?g.paired[t]:g[t];
 const empty=msg=>'<p class="empty">'+esc(msg)+'</p>';
 let task='r', scope=groups[0], stats=scope.r;
 $('files').textContent=data.file+'　·　人工评分目录 '+data.folder;
@@ -671,11 +778,25 @@ $('auditTitle').textContent='配对核对与排除原因（'+issues.length+' 条
 $('audit').innerHTML=issues.length?'<table><thead><tr><th>类别</th><th>案例或文件</th><th>原因</th></tr></thead><tbody>'+
     issues.map(a=>'<tr>'+a.map(s=>'<td>'+esc(s)+'</td>').join('')+'</tr>').join('')+'</tbody></table>':empty('未发现需要核对的记录。');
 $('scope').innerHTML=groups.map((g,i)=>`<option value="${i}">${esc(g.name||'全部语种')}</option>`).join('');
+function drawPaired(){
+  const p=scope.paired;
+  $('paired').hidden=$('sample').hidden=task==='mos';
+  if(task==='mos')return;
+  const ci=p.ci?'Δρ 的 95% 区间为 '+p.ci.map(rho).join(' ～ ')+'。':'';
+  const row=(name,fmt,field,diff)=>`<tr><td>${name}</td>${['r','text'].map(t=>
+    `<td class="${t===task?'selected':''}">${fmt(p[t][field])}</td>`).join('')}<td>${diff}</td></tr>`;
+  $('paired').innerHTML=`<div><h3>两版对照 · 共同有效 ${p.n} 张</h3>
+    <p class="hint">其中 ${p.visual} 张含视觉命题，${p.changed} 张的 R 发生变化。</p>
+    <p>${esc(p.note)}</p><p class="hint">${ci}差值为含视觉减去不含视觉。</p></div>
+    <div class="scroll"><table><thead><tr><th>与人工总分比较</th><th>含视觉</th><th>不含视觉</th><th>差值</th></tr></thead>
+    <tbody>${row('Spearman ρ',rho,'rho',signed(p.delta,3))}
+    ${row('两两一致率',pct,'rate',signed(p.rateDelta==null?null:p.rateDelta*100,1,' 个百分点'))}</tbody></table></div>`;
+}
 function drawSummary(){
   const s=stats;
   const stat=(label,value,detail)=>`<div class="stat"><label>${label}</label><b>${value}</b><small>${detail}</small></div>`;
   const ci=s.ci?'95% 区间　'+s.ci.map(rho).join(' ～ '):'未估计区间';
-  $('metrics').innerHTML=stat('Spearman ρ',rho(s.rho),ci)+
+  $('metrics').innerHTML=stat(data.tasks[task]+' · Spearman ρ',rho(s.rho),ci)+
     stat('两两排序一致率',pct(s.rate),`同序 ${s.agree} / 可比较 ${s.total} 对`)+
     stat('有效图片',s.n+' / '+scope.ids.length,'同图匹配中有 '+(scope.ids.length-s.n)+' 张未纳入本项');
   $('verdict').textContent=s.verdict;
@@ -686,9 +807,13 @@ function drawSummary(){
     `<div style="background:var(--${c});width:${100*n/s.total}%"></div>`).join('')+'</div>':'')+
     '<div class="legend">'+segments.map(([k,n,c])=>`<span style="--c:var(--${c})">${k} ${n} 对　${pct(s.total?n/s.total:null)}</span>`).join('')+
     `<small>人工同分排除 ${s.humanTie} 对</small></div>`;
-  $('breakdown').innerHTML='<table><thead><tr><th>数据包</th><th>同图</th><th>解读图数</th><th>解读 ρ</th><th>解读同序率</th><th>摘要图数</th><th>摘要 ρ</th><th>摘要同序率</th></tr></thead><tbody>'+
+  $('groupHint').textContent=($('sample').value==='common'?'两版解读使用每个包的共同有效图。':'两版解读分别使用各自的有效图，图数可能不同。')+
+    ' 摘要单独排名。全部语种的排名包含跨语种比较。';
+  $('breakdown').innerHTML='<table><thead><tr><th rowspan="2">数据包</th><th rowspan="2">同图</th>'+
+    ['r','text','mos'].map(t=>`<th colspan="3">${data.tasks[t]}</th>`).join('')+'</tr><tr>'+
+    '<th>有效图</th><th>ρ</th><th>同序率</th>'.repeat(3)+'</tr></thead><tbody>'+
     groups.map((g,i)=>`<tr class="${scope===g?'active':''}"><td><button class="jump" data-scope="${i}">${esc(g.name||'全部语种')}</button></td>
-    <td>${g.ids.length}</td>${[g.r,g.mos].map(t=>`<td>${t.n}</td><td>${rho(t.rho)}</td><td>${pct(t.rate)}</td>`).join('')}</tr>`).join('')+'</tbody></table>';
+    <td>${g.ids.length}</td>${[selection(g,'r'),selection(g,'text'),g.mos].map(t=>`<td>${t.n}</td><td>${rho(t.rho)}</td><td>${pct(t.rate)}</td>`).join('')}</tr>`).join('')+'</tbody></table>';
 }
 function drawPlot(){
   const target=$('plot'), ids=scope.ids.filter(i=>stats.ranks[i]);
@@ -698,16 +823,16 @@ function drawPlot(){
   const xs=ids.map(i=>rows[i].human);
   let a=Math.floor(Math.min(...xs)/5)*5,b=Math.ceil(Math.max(...xs)/5)*5;
   if(b-a<10){a=Math.max(0,Math.min(a-5,90));b=a+10;}
-  const base=task==='r'?0:1,cap=task==='r'?100:5;
+  const base=task==='mos'?1:0,cap=task==='mos'?5:100;
   const fx=x=>left+(x-a)/(b-a)*(right-left);
   const fy=y=>bottom-(y-base)/(cap-base)*(bottom-top);
   let svg=`<svg viewBox="0 0 ${W} ${H}" role="group" aria-label="人工与 AI 评分散点图">
-      <text x="3" y="12">${task==='r'?'解读 R':'摘要评分'}</text>
+      <text x="3" y="12">${data.tasks[task]}</text>
       <text x="${W/2}" y="${H-3}" text-anchor="middle">人工总分</text>`;
   for(let j=0;j<=4;j++){
     const y=base+(cap-base)*j/4;
     svg+=`<path d="M${left} ${fy(y)}H${right}" stroke="#dbe4e8" stroke-dasharray="3 3"/>
-      <text text-anchor="end" x="${left-7}" y="${fy(y)+4}">${y}${task==='r'?'%':''}</text>`;
+      <text text-anchor="end" x="${left-7}" y="${fy(y)+4}">${y}${task==='mos'?'':'%'}</text>`;
   }
   const steps=W>360?5:Math.min(4,b-a);
   for(let j=0;j<=steps;j++){
@@ -755,12 +880,13 @@ function drawGaps(){
 
 function details(i){
   const c=rows[i], box=s=>`<div class="text">${esc(s||'—')}</div>`;
-  const reason=Object.values(c.why).filter(Boolean).join(' · ');
+  const reason=Object.entries(c.why).filter(([,why])=>why).map(([t,why])=>data.tasks[t]+' 未计入，'+why).join('。');
   const dims=Object.entries(data.fields).map(([k,label])=>`<span>${label} ${c.parts[k]??'—'}</span>`).join('');
   const notes=c.notes.map(([k,v])=>box(k+'　'+v)).join('')||'<p class="hint">无人工备注</p>';
-  const visualCount=c.facts.filter(f=>f[6]).length;
+  const visualCount=c.visualCount, visualHits=c.facts.filter(f=>f[6]&&f[1]==='命中').length;
+  const visualLabel=x=>x==null?'<b class="red">来源待核</b>　':x?'<b class="blue">纯视觉 · 仅含视觉版计入</b>　':'';
   const facts=c.facts.map(([id,status,prop,excerpt,evidence,tags,visual])=>`<div class="fact">
-    <b class="${status==='命中'?'teal':'red'}">${esc(status)}</b>　${esc(id)}　${visual?'<b class="blue">视觉事实</b>　':''}${esc(tags)}
+    <b class="${status==='命中'?'teal':'red'}">${esc(status)}</b>　${esc(id)}　${visualLabel(visual)}${esc(tags)}
     <p>${esc(prop)}</p>${excerpt?box(excerpt):''}<small>${esc(evidence)}</small></div>`).join('');
   return `<div class="detail"><figure><a href="${esc(c.url)}" target="_blank" rel="noopener">
     <img loading="lazy" src="${esc(c.url)}" alt="${esc(c.key)}">打开原图 ↗</a>
@@ -772,7 +898,10 @@ function details(i){
     <h3>模型摘要　${esc(aiText(c,'mos'))}</h3>${box(c.summary)}
     ${c.reason?'<p class="text">'+esc(c.reason)+'</p>':''}
     ${c.gold?'<h3>金标摘要</h3>'+box(c.gold):''}
-    <h3>模型解读　R ${esc(aiText(c,'r'))}</h3>${box(c.interpretation)}
+    <h3>模型解读</h3><div class="mini"><span>含视觉 R　${esc(aiText(c,'r'))}</span>
+    <span>不含视觉 R　${esc(aiText(c,'text'))}</span><span>含视觉减去不含视觉　${signed(difference(c),2,' 个百分点')}</span></div>
+    <p class="hint">共 ${c.facts.length} 条命题，其中已标视觉命题 ${visualCount} 条，命中 ${visualHits} 条。</p>
+    ${box(c.interpretation)}
     ${c.extras?'<h3>金标外断言</h3>'+box(c.extras):''}
     ${facts?'<details><summary>逐条核对命题与依据（'+c.facts.length+' 条）</summary>'+facts+'</details>':''}
     ${c.pictures.length||visualCount?'<details><summary>画面描述 · 已标视觉命题 '+visualCount+' 条</summary><p class="hint">只有拆成命题的画面信息直接参与 R，描述本身不重复计分。</p>'+c.pictures.map(box).join('')+'</details>':''}
@@ -789,6 +918,10 @@ function drawList(){
     const name=()=>rows[i].key.localeCompare(rows[j].key,'zh-CN',{numeric:true});
     if(how==='name')return name();
     if(how==='human')return rows[j].human-rows[i].human||name();
+    if(how==='visual'){
+      const size=k=>difference(rows[k])==null?-1:Math.abs(difference(rows[k]));
+      return size(j)-size(i)||name();
+    }
     const diff=Number(!!stats.ranks[j])-Number(!!stats.ranks[i]);
     if(diff||!stats.ranks[i])return diff||name();
     if(how==='ai')return rows[j][task]-rows[i][task]||name();
@@ -799,11 +932,12 @@ function drawList(){
   $('shown').textContent=`显示 ${ids.length} / ${scope.ids.length} 张`;
   $('list').innerHTML=ids.map(i=>{
     const c=rows[i], ranks=stats.ranks[i], d=ranks?delta(i):0;
-    const badge=!ranks?'未计入':d===0?'同名次':(d>0?'靠前 ':'靠后 ')+rank(Math.abs(d))+' 名';
+    const excluded=c[task]!=null?'另一版无分':'未计入';
+    const badge=!ranks?excluded:d===0?'同名次':(d>0?'靠前 ':'靠后 ')+rank(Math.abs(d))+' 名';
     return `<details class="item" id="c${i}" data-i="${i}"><summary>
       <span><span class="name">${esc(c.key.split('/').slice(2).join('/'))}</span><small>${esc(c.pkg)}</small></span>
       <span class="blue"><small>人工总分${ranks?' · 第 '+rank(ranks[0])+' 名':''}</small>${c.human}</span>
-      ${['r','mos'].map(t=>`<span class="${task===t?'teal':''}"><small>${t==='mos'?'摘要':'解读 R'}${task===t&&ranks?' · 第 '+rank(ranks[1])+' 名':''}</small>${esc(aiText(c,t))}</span>`).join('')}
+      ${['r','text','mos'].map(t=>`<span class="${task===t?'teal':''}"><small>${data.tasks[t]}${task===t&&ranks?' · 第 '+rank(ranks[1])+' 名':''}</small>${esc(aiText(c,t))}</span>`).join('')}
       <span><small>AI 相对人工</small>${badge}</span></summary></details>`;
   }).join('')||empty('没有符合条件的案例，请检查筛选条件或配对记录。');
   for(const item of $('list').querySelectorAll('.item')){
@@ -814,9 +948,9 @@ function drawList(){
 }
 function draw(){
   scope=groups[+$('scope').value];
-  stats=scope[task];
+  stats=selection(scope,task);
   document.querySelectorAll('[data-task]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.task===task)));
-  drawSummary();drawPlot();drawGaps();drawList();
+  drawPaired();drawSummary();drawPlot();drawGaps();drawList();
 }
 function clearList(){
   $('query').value='';$('order').value='gap';$('subset').value='all';drawList();
@@ -837,7 +971,7 @@ document.addEventListener('click',e=>{
 $('list').addEventListener('error',e=>{
   if(e.target.tagName==='IMG')e.target.closest('figure').querySelector('.red').hidden=false;
 },true);
-$('scope').onchange=draw;
+$('scope').onchange=$('sample').onchange=draw;
 $('clear').onclick=clearList;
 for(const key of ['order','subset','query'])$(key).oninput=drawList;
 $('log').open=!rows.length;
@@ -850,7 +984,7 @@ draw();
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="从 evaluate.py 的 HTML 与人工 JSON 目录生成离线排序对比报告")
+    parser = argparse.ArgumentParser(description="离线比较含视觉 R、不含视觉 R、摘要评分与人工总分的排序")
     default = Path("ours_evaluation.html")
     if not default.is_file():
         default = Path(__file__).resolve().parent / "image" / "261202" / default
@@ -881,9 +1015,14 @@ def main(argv=None):
             row["url"] = image_url(root, row["key"], out)
         print(f"[配对] AI {len(ai)} 张  人工 {len(humans)} 条（{files} 个文件）  同图 {len(rows)} 张", flush=True)
         groups = analyze(rows)
+        paired = groups[0]["paired"]
+        delta = f"{paired['delta']:+.3f}" if paired["delta"] is not None else "N/A"
+        print(f"[两版共同有效] {paired['n']} 张  含视觉命题 {paired['visual']} 张  "
+              f"分数变化 {paired['changed']} 张  Δρ（含视觉减不含视觉）{delta}  {paired['note']}", flush=True)
         for task, title in TASKS.items():
-            print(f"[{title}] {groups[0][task]['verdict']}", flush=True)
-        data = dict(file=html.name, folder=human_dir.name, fields=FIELDS, aiCount=len(ai),
+            selected = groups[0] if task == "mos" else paired
+            print(f"[{title}] {selected[task]['verdict']}", flush=True)
+        data = dict(file=html.name, folder=human_dir.name, fields=FIELDS, tasks=TASKS, aiCount=len(ai),
                     humanCount=len(humans), files=files, rows=rows, groups=groups, issues=issues)
         write_report(out, data)
         if issues:
